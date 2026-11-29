@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/hashing"
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/supervisor/runtime"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/values"
@@ -20,7 +19,6 @@ import (
 type mockRunHandle struct {
 	id         string
 	status     runtime.Status
-	logs       *logs.Session
 	stopErr    error
 	inspectErr error
 	logsErr    error
