@@ -2,9 +2,10 @@ use crate::{errors::ClientError, handles::*, policies::*, states::ConnectState};
 use knot_core::consts::{KNOT_DAEMON_LOCK_FILE, KNOT_SOCKET_FILE};
 use knot_core::paths::{KNOT_DAEMON_BINARY_NAME, daemon_binary_path, daemon_runtime_dir};
 use knot_sys::{Process, ProcessError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tracing::{debug, instrument, trace, warn};
+use tracing::{debug, error, instrument, trace, warn};
 
 /// A builder interface for configuring and bootstrapping a connection to the Knot daemon.
 ///
@@ -148,41 +149,28 @@ impl ClientBuilder {
                 }))
             }
 
-            Err(ProcessError::NotRunning) => {
+            Err(
+                ProcessError::NotRunning | ProcessError::Reused | ProcessError::Mismatch { .. },
+            ) => {
+                warn!(
+                pid = daemon_pid,
+                        expected = %expected_name,
+                        "process is stale or does not match the expected daemon; treating as stale"
+                    );
+
+                Ok(ConnectState::Stale(StaleHandle {
+                    runtime_dir,
+                    daemon_path: self.daemon_path,
+                    policy: Arc::clone(&policy),
+                }))
+            }
+
+            Err(ProcessError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                 warn!(
                     pid = daemon_pid,
                     expected = %expected_name,
+                    error = %e,
                     "process does not exist; treating as stale"
-                );
-
-                Ok(ConnectState::Stale(StaleHandle {
-                    runtime_dir,
-                    daemon_path: self.daemon_path,
-                    policy: Arc::clone(&policy),
-                }))
-            }
-
-            Err(ProcessError::Reused) => {
-                warn!(
-                    pid = daemon_pid,
-                    expected = %expected_name,
-                    "process exists but is not a knot daemon; treating as stale"
-                );
-
-                Ok(ConnectState::Stale(StaleHandle {
-                    runtime_dir,
-                    daemon_path: self.daemon_path,
-                    policy: Arc::clone(&policy),
-                }))
-            }
-
-            Err(ProcessError::Mismatch { expected, actual }) => {
-                warn!(
-                    pid = daemon_pid,
-                    actual = %actual,
-                    expected = %expected,
-                    "process at this PID does not match the expected daemon binary; \
-                     treating as stale"
                 );
 
                 Ok(ConnectState::Stale(StaleHandle {
@@ -196,11 +184,32 @@ impl ClientBuilder {
                 warn!(
                     pid = daemon_pid,
                     expected = %expected_name,
-                    "failed to bind to process: {}",
-                    e
+                    error = %e,
+                    "failed to bind to process"
                 );
 
                 Err(ClientError::Io(e))
+            }
+
+            Err(ProcessError::Unsupported) => {
+                error!(
+                    pid = daemon_pid,
+                    expected = %expected_name,
+                    "process inspection is unsupported on this platform"
+                );
+
+                Err(ClientError::Unsupported)
+            }
+
+            Err(ProcessError::Other(e)) => {
+                error!(
+                    pid = daemon_pid,
+                    expected = %expected_name,
+                    error = %e,
+                    "unexpected error while inspecting process"
+                );
+
+                Err(ClientError::Other(e))
             }
         }
     }

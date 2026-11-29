@@ -1,4 +1,4 @@
-use std::io;
+use std::{error, io};
 use thiserror::Error;
 
 /// Represents errors that can occur during a process-related operation.
@@ -23,4 +23,20 @@ pub enum ProcessError {
 
     #[error("io error")]
     Io(#[from] io::Error),
+
+    #[error("process information is unsupported on this platform")]
+    Unsupported,
+
+    #[error("failed to query process information: {0}")]
+    Other(#[source] Box<dyn error::Error + Send + Sync + 'static>),
+}
+
+impl From<sysinfo::Error> for ProcessError {
+    fn from(err: sysinfo::Error) -> Self {
+        match err {
+            sysinfo::Error::Unsupported => Self::Unsupported,
+            sysinfo::Error::Io(err) => Self::Io(err),
+            sysinfo::Error::Other(err) => Self::Other(err),
+        }
+    }
 }

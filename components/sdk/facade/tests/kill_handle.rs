@@ -47,7 +47,7 @@ fn process_start_time(pid: u32) -> Option<u64> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
     let sys_pid = Pid::from(pid as usize);
-    let mut system = System::new();
+    let mut system = System::new().unwrap();
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[sys_pid]),
         false,
@@ -127,7 +127,7 @@ async fn wait_until_process_exits(pid: u32, expected_start_time: u64) {
                 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
                 let sys_pid = Pid::from(pid as usize);
-                let mut system = System::new();
+                let mut system = System::new().unwrap();
 
                 system.refresh_processes_specifics(
                     ProcessesToUpdate::Some(&[sys_pid]),
@@ -165,7 +165,7 @@ fn current_process_name(pid: u32) -> String {
 
     let sys_pid = Pid::from(pid as usize);
 
-    let mut system = System::new();
+    let mut system = System::new().unwrap();
 
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[sys_pid]),

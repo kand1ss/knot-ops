@@ -131,16 +131,9 @@ impl ProcessControl for LinuxProcessHandle {
         }
 
         let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
-        let process_ref = unsafe {
-            AsyncFd::register_with_interest(
-                fd,
-                Interest::READABLE,
-            )
-        }
-    .map_err(|err| map_signal_error(err.into()))?;
-        Ok(Self {
-            process_ref,
-        })
+        let process_ref = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+            .map_err(|err| map_signal_error(err.into()))?;
+        Ok(Self { process_ref })
     }
 
     /// Immediately terminates the referenced process using `SIGKILL`.

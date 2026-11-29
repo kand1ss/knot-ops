@@ -38,6 +38,12 @@ pub enum ClientError {
 
     #[error("the daemon rejects a provided revision")]
     WrongRevision,
+
+    #[error("operation is unsupported on this platform")]
+    Unsupported,
+
+    #[error("unexpected process inspection error: {0}")]
+    Other(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
 }
 
 impl ClientError {
@@ -55,7 +61,9 @@ impl ClientError {
             ),
             Self::WrongRevision => Some(
                 "handshake with the daemon not established, or a revision was changed between calls".to_string()
-            )
+            ),
+            Self::Unsupported => None,
+            Self::Other(e) => Some(e.to_string()),
         }
     }
 
@@ -103,6 +111,8 @@ impl ClientError {
                 or a valid user profile on Windows), then retry.",
             ),
             Self::WrongRevision => Some("try executing the command again"),
+            Self::Unsupported => None,
+            Self::Other(_) => None,
         }
     }
 }

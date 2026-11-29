@@ -97,9 +97,9 @@ impl<T: ProcessControl> PlatformProcess<T> {
         let metadata = tokio::task::spawn_blocking(move || ProcessMetadata::extract(pid))
             .await
             .map_err(|e| ProcessError::Io(io::Error::other(e)))?
-            .map_err(|e| match e.kind() {
-                ErrorKind::NotFound => ProcessError::NotRunning,
-                _ => ProcessError::Io(e),
+            .map_err(|err| match err {
+                ProcessError::Io(e) if e.kind() == ErrorKind::NotFound => ProcessError::NotRunning,
+                err => err,
             })?;
 
         Ok(metadata)
