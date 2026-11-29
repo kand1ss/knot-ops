@@ -55,9 +55,15 @@ impl MacosProcessHandle {
 
             Ok(_) => Err(ProcessError::Reused),
 
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(ProcessError::NotRunning),
+            Err(ProcessError::NotRunning) => Err(ProcessError::NotRunning),
 
-            Err(error) => Err(ProcessError::Io(error)),
+            Err(ProcessError::Io(error))
+            if error.kind() == io::ErrorKind::NotFound =>
+                {
+                    Err(ProcessError::NotRunning)
+                }
+
+            Err(error) => Err(error),
         }
     }
 
@@ -80,9 +86,18 @@ impl MacosProcessHandle {
     fn check_identity(&self) -> Result<bool, ProcessError> {
         match ProcessMetadata::extract(self.fingerprint.pid) {
             Ok(metadata) if metadata == self.fingerprint => Ok(true),
+
             Ok(_) => Err(ProcessError::Reused),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(ProcessError::Io(e)),
+
+            Err(ProcessError::NotRunning) => Ok(false),
+
+            Err(ProcessError::Io(error))
+            if error.kind() == io::ErrorKind::NotFound =>
+                {
+                    Ok(false)
+                }
+
+            Err(error) => Err(error),
         }
     }
 }
