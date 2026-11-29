@@ -5,6 +5,7 @@ use crate::metadata::ProcessMetadata;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
+use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
 /// A reference to a Linux process represented by an owned `pidfd`.
@@ -130,9 +131,9 @@ impl ProcessControl for LinuxProcessHandle {
         }
 
         let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
-        Ok(Self {
-            process_ref: ProcessRef::new(fd)?,
-        })
+        let process_ref = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+            .map_err(|err| map_signal_error(err.into()))?;
+        Ok(Self { process_ref })
     }
 
     /// Immediately terminates the referenced process using `SIGKILL`.

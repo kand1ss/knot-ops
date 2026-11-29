@@ -41,7 +41,7 @@ fn fixture_process() -> (PathBuf, Vec<String>, &'static str) {
 
 fn process_exists(pid: u32) -> bool {
     let sys_pid = Pid::from(pid as usize);
-    let mut system = System::new();
+    let mut system = System::new().unwrap();
 
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[sys_pid]),

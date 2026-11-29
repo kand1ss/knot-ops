@@ -31,7 +31,7 @@ fn fixture_binary() -> PathBuf {
 
 /// True if `pid` is still present in the OS process table.
 fn pid_exists(pid: u32) -> bool {
-    let mut sys = System::new();
+    let mut sys = System::new().unwrap();
     sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[Pid::from(pid as usize)]),
         false,
@@ -52,7 +52,7 @@ async fn wait_until_process_exits(pid: u32, expected_start_time: u64) {
                 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
                 let sys_pid = Pid::from(pid as usize);
-                let mut system = System::new();
+                let mut system = System::new().unwrap();
 
                 system.refresh_processes_specifics(
                     ProcessesToUpdate::Some(&[sys_pid]),
@@ -92,7 +92,7 @@ async fn wait_until_process_exits(pid: u32, expected_start_time: u64) {
 
 /// Reads the OS-reported start_time for `pid`, if the process currently exists.
 fn pid_start_time(pid: u32) -> Option<u64> {
-    let mut sys = System::new();
+    let mut sys = System::new().unwrap();
     sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[Pid::from(pid as usize)]),
         false,

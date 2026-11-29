@@ -1,3 +1,4 @@
+use knot_sys::ProcessError;
 use knot_sys::metadata::ProcessMetadata;
 use serial_test::serial;
 use std::io;
@@ -68,7 +69,13 @@ fn returns_not_found_for_nonexistent_process() {
 
     let error = result.expect_err("expected process lookup to fail");
 
-    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(
+        matches!(
+            error,
+            ProcessError::Io(ref err) if err.kind() == io::ErrorKind::NotFound
+        ),
+        "expected NotFound, got: {error:?}"
+    );
 }
 
 #[test]

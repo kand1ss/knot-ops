@@ -1,3 +1,4 @@
+use crate::ProcessError;
 use std::io;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -60,9 +61,9 @@ impl ProcessMetadata {
     ///
     /// Other errors returned by the underlying process metadata operations are
     /// propagated as [`io::Error`].
-    pub fn extract(pid: u32) -> io::Result<ProcessMetadata> {
+    pub fn extract(pid: u32) -> Result<ProcessMetadata, ProcessError> {
         let sys_pid = Pid::from(pid as usize);
-        let mut sys = System::new();
+        let mut sys = System::new()?;
 
         sys.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[sys_pid]),
