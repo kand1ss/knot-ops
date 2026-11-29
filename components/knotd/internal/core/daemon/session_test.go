@@ -13,6 +13,7 @@ import (
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/requests"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/task"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/hashing"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/phase"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry/workspace"
@@ -126,7 +127,7 @@ type fakeRuntime struct {
 	onStart func(ctx context.Context, name values.ServiceName) error // set before Up
 }
 
-func (r *fakeRuntime) Start(ctx context.Context, s domain.ServiceSpec) (runtime.RunHandle, error) {
+func (r *fakeRuntime) Start(ctx context.Context, s domain.ServiceSpec, log *logs.Session) (runtime.RunHandle, error) {
 	r.j.add("start:" + string(s.Name))
 	if r.onStart != nil {
 		if err := r.onStart(ctx, s.Name); err != nil {
@@ -145,6 +146,7 @@ type env struct {
 	wsReg   *fakeWsRegistry
 	rtReg   *fakeRtRegistry
 	rt      *fakeRuntime
+	log     *logs.Manager
 	sess    *TaskSession
 	sessCtx context.Context
 }
@@ -155,17 +157,29 @@ func spec(name string, deps ...values.ServiceName) domain.ServiceSpec {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
+
+	s, err := logs.NewMemorySink(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := logs.NewManager(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	j := &journal{}
 	e := &env{
 		t: t, j: j, lock: core.NewWorkspaceLock(),
 		wsReg: &fakeWsRegistry{recs: map[values.WorkspaceID]workspace.Record{}},
 		rtReg: &fakeRtRegistry{items: map[values.ServiceName]registry.ServiceHandle{}},
+		log:   m,
 		rt:    &fakeRuntime{j: j},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	e.sessCtx = ctx
-	runner := phase.NewRunner(e.rtReg, e.lock, e.rt)
+	runner := phase.NewRunner(e.rtReg, e.lock, e.rt, e.log, t.Context())
 	e.sess = NewTask(ctx, cancel, values.NewTaskID(), e.wsReg, e.rtReg, e.lock, runner)
 	return e
 }
@@ -176,7 +190,7 @@ func (e *env) newSession() *TaskSession {
 	e.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	e.t.Cleanup(cancel)
-	runner := phase.NewRunner(e.rtReg, e.lock, e.rt)
+	runner := phase.NewRunner(e.rtReg, e.lock, e.rt, e.log, ctx)
 	return NewTask(ctx, cancel, values.NewTaskID(), e.wsReg, e.rtReg, e.lock, runner)
 }
 

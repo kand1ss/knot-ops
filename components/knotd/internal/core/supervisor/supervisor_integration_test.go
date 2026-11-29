@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry/runstate"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/supervisor"
@@ -18,59 +21,136 @@ import (
 
 type realOSProcessHandle struct {
 	mu       sync.Mutex
+	stopMu   sync.Mutex
 	cmd      *exec.Cmd
+	session  *logs.Session
 	id       string
 	exited   bool
 	exitCode *int32
+	done     chan struct{}
 }
 
-func startRealProcess(command string, args ...string) (*realOSProcessHandle, error) {
+func startRealProcess(
+	std *logs.Session,
+	command string,
+	args ...string,
+) (*realOSProcessHandle, error) {
 	cmd := exec.Command(command, args...)
+
+	if std != nil {
+		cmd.Stdout = std.Stdio.Stdout
+		cmd.Stderr = std.Stdio.Stderr
+	}
+
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("start process: %w", err)
 	}
 
 	h := &realOSProcessHandle{
-		cmd: cmd,
-		id:  cmd.String(),
+		cmd:     cmd,
+		session: std,
+		id:      strconv.Itoa(cmd.Process.Pid),
+		done:    make(chan struct{}),
 	}
 
 	go func() {
-		err := cmd.Wait()
-		h.mu.Lock()
-		defer h.mu.Unlock()
+		_ = cmd.Wait()
 
-		h.exited = true
-		if err != nil {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
-				code := int32(exitErr.ExitCode())
-				h.exitCode = &code
-				return
-			}
+		var code int32
+		if cmd.ProcessState != nil {
+			code = int32(cmd.ProcessState.ExitCode())
 		}
-		code := int32(0)
+
+		h.mu.Lock()
+		h.exited = true
 		h.exitCode = &code
+		h.mu.Unlock()
+
+		close(h.done)
 	}()
 
 	return h, nil
 }
 
-func wrapStartRealProcess(t *testing.T, command string, args ...string) *realOSProcessHandle {
-	h, err := startRealProcess(command, args...)
+func wrapStartRealProcess(
+	t *testing.T,
+	std *logs.Session,
+	command string,
+	args ...string,
+) *realOSProcessHandle {
+	t.Helper()
+
+	h, err := startRealProcess(std, command, args...)
 	if err != nil {
-		t.Fatalf("Error when starting process: %s", err)
+		t.Fatal(err)
 	}
+
 	return h
 }
 
 func (h *realOSProcessHandle) ID() string { return h.id }
 
-func (h *realOSProcessHandle) Stop(_ context.Context, _ time.Duration) error {
-	if h.cmd.Process != nil {
-		return h.cmd.Process.Kill()
+const testForceKillTimeout = 5 * time.Second
+
+func (h *realOSProcessHandle) Stop(
+	ctx context.Context,
+	grace time.Duration,
+) error {
+	h.stopMu.Lock()
+	defer h.stopMu.Unlock()
+
+	// Already exited.
+	select {
+	case <-h.done:
+		return nil
+	default:
 	}
-	return nil
+
+	if grace > 0 {
+		if err := h.cmd.Process.Signal(os.Interrupt); err != nil &&
+			!errors.Is(err, os.ErrProcessDone) {
+			return fmt.Errorf("send interrupt: %w", err)
+		}
+
+		gctx, cancel := context.WithTimeout(ctx, grace)
+
+		select {
+		case <-h.done:
+			cancel()
+			return nil
+
+		case <-gctx.Done():
+			cancel()
+
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// Grace expired. Escalate to Kill().
+		}
+	}
+
+	if err := h.cmd.Process.Kill(); err != nil &&
+		!errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("kill process: %w", err)
+	}
+
+	fctx, cancel := context.WithTimeout(ctx, testForceKillTimeout)
+	defer cancel()
+
+	select {
+	case <-h.done:
+		return nil
+
+	case <-fctx.Done():
+		if errors.Is(fctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf(
+				"process %d did not exit after force kill",
+				h.cmd.Process.Pid,
+			)
+		}
+
+		return ctx.Err()
+	}
 }
 
 func (h *realOSProcessHandle) Inspect(_ context.Context) (runtime.Status, error) {
@@ -83,13 +163,79 @@ func (h *realOSProcessHandle) Inspect(_ context.Context) (runtime.Status, error)
 	}, nil
 }
 
+const logDrainTimeout = 5 * time.Second
+
+func (h *realOSProcessHandle) DrainLogs() error {
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		logDrainTimeout,
+	)
+	defer cancel()
+
+	select {
+	case <-h.session.Drained:
+		return h.session.Err()
+
+	case <-ctx.Done():
+		h.session.ForceClose()
+		<-h.session.Drained
+
+		return errors.Join(
+			h.session.Err(),
+		)
+	}
+}
+
+type testStdio struct {
+	stdio   *logs.Stdio
+	session *logs.Session
+	sink    *logs.MemorySink
+}
+
+func newStd(
+	t *testing.T,
+	service values.ServiceName,
+) *testStdio {
+	t.Helper()
+
+	sink, err := logs.NewMemorySink(100)
+	if err != nil {
+		t.Fatal(err)
+		return nil
+	}
+
+	manager, err := logs.NewManager(sink)
+	if err != nil {
+		t.Fatal(err)
+		return nil
+	}
+
+	session, err := manager.Open(
+		t.Context(),
+		values.NewWorkspaceId(),
+		service,
+	)
+	if err != nil {
+		t.Fatal(err)
+		return nil
+	}
+
+	return &testStdio{
+		stdio:   session.Stdio,
+		session: session,
+		sink:    sink,
+	}
+}
+
 func TestIntegration_Supervisor_DetectsRealProcessExit(t *testing.T) {
 	t.Parallel()
 
 	wsID := values.NewWorkspaceId()
 	reg := runstate.NewInMemoryRuntimeRegistry()
+	sess := newStd(t, values.ServiceName("test"))
+	handle, err := startRealProcess(sess.session, "sh", "-c", "exit 42")
+	sess.session.Commit(err == nil)
 
-	handle, err := startRealProcess("sh", "-c", "exit 42")
 	if err != nil {
 		t.Skipf("skipping test: system cannot execute shell command: %v", err)
 	}
@@ -136,7 +282,10 @@ func TestIntegration_Supervisor_KeepsRunningProcessUntilKilled(t *testing.T) {
 	wsID := values.NewWorkspaceId()
 	reg := runstate.NewInMemoryRuntimeRegistry()
 
-	handle, err := startRealProcess("sleep", "10")
+	sess := newStd(t, values.ServiceName("test"))
+	handle, err := startRealProcess(sess.session, "sleep", "10")
+	sess.session.Commit(err == nil)
+
 	if err != nil {
 		t.Skipf("skipping test: sleep command failed: %v", err)
 	}
@@ -183,13 +332,14 @@ func TestIntegration_Supervisor_KeepsRunningProcessUntilKilled(t *testing.T) {
 func TestIntegration_Supervisor_MultipleParallelProcesses(t *testing.T) {
 	t.Parallel()
 
+	sess := newStd(t, values.ServiceName("test"))
 	wsID := values.NewWorkspaceId()
 	reg := runstate.NewInMemoryRuntimeRegistry()
 
-	h1 := wrapStartRealProcess(t, "sh", "-c", "exit 1")
-	h2 := wrapStartRealProcess(t, "sleep", "10")
+	h1 := wrapStartRealProcess(t, sess.session, "sh", "-c", "exit 1")
+	h2 := wrapStartRealProcess(t, sess.session, "sleep", "10")
 	defer func() { _ = h2.Stop(context.Background(), 0) }()
-	h3 := wrapStartRealProcess(t, "sh", "-c", "exit 0")
+	h3 := wrapStartRealProcess(t, sess.session, "sh", "-c", "exit 0")
 
 	_ = reg.Register(registry.ServiceHandle{Workspace: wsID, Service: "p1-fail", Handle: h1})
 	_ = reg.Register(registry.ServiceHandle{Workspace: wsID, Service: "p2-alive", Handle: h2})
@@ -198,6 +348,7 @@ func TestIntegration_Supervisor_MultipleParallelProcesses(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	sup, err := supervisor.NewSupervisor(reg, 15*time.Millisecond)
+	sess.session.Commit(err == nil)
 	if err != nil {
 		t.Fatalf("Error when creating supervisor: %s", err)
 	}
@@ -242,7 +393,9 @@ func TestIntegration_Supervisor_DynamicProcessAddition_DetectsExit(t *testing.T)
 
 	time.Sleep(30 * time.Millisecond)
 
-	proc, err := startRealProcess("sh", "-c", "exit 77")
+	sess := newStd(t, values.ServiceName("test"))
+	proc, err := startRealProcess(sess.session, "sh", "-c", "exit 77")
+	sess.session.Commit(err == nil)
 	if err != nil {
 		t.Skipf("skipping test: system unable to exec process: %v", err)
 	}
@@ -287,7 +440,9 @@ func TestIntegration_Supervisor_DynamicProcessAddition_MonitorsAndReactsToTermin
 
 	go sup.Run(ctx)
 
-	proc, err := startRealProcess("sleep", "10")
+	sess := newStd(t, values.ServiceName("test"))
+	proc, err := startRealProcess(sess.session, "sleep", "10")
+	sess.session.Commit(err == nil)
 	if err != nil {
 		t.Skipf("skipping test: sleep command failed: %v", err)
 	}
@@ -344,7 +499,9 @@ func TestIntegration_Supervisor_ConcurrentDynamicRegistrations(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 
-			p, err := startRealProcess("sh", "-c", "exit 0")
+			sess := newStd(t, values.ServiceName("test"))
+			p, err := startRealProcess(sess.session, "sh", "-c", "exit 0")
+			sess.session.Commit(err == nil)
 			if err != nil {
 				return
 			}

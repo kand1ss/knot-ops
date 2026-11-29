@@ -10,11 +10,13 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 )
 
 // buildCommand prepares an exec.Cmd configured to run a service command on Windows.
@@ -27,13 +29,18 @@ import (
 // immediately after creation. This guarantees that attachToContainer can assign
 // the process to a Job Object before any child processes can be spawned, closing
 // the process-leak race condition.
-func buildCommand(service domain.ServiceSpec) (*exec.Cmd, error) {
+func buildCommand(service domain.ServiceSpec, std *logs.Stdio) (*exec.Cmd, error) {
 	if strings.TrimSpace(service.Command) == "" {
 		return nil, fmt.Errorf("command cannot be empty or whitespace-only")
 	}
 
 	cmd := exec.Command("cmd.exe")
 	cmd.Dir = service.Directory
+	if std != nil {
+		cmd.Stdout = std.Stdout
+		cmd.Stderr = std.Stderr
+	}
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = mergeEnv(os.Environ(), service.Env)
 
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -42,8 +49,6 @@ func buildCommand(service domain.ServiceSpec) (*exec.Cmd, error) {
 	}
 
 	cmd.Args = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
 	cmd.Stdin = nil
 
 	return cmd, nil

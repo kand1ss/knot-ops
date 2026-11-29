@@ -41,7 +41,7 @@ if "%~1"=="hello world" (
 		Directory: tmpDir,
 	}
 
-	cmd, err := buildCommand(svc)
+	cmd, err := buildCommand(svc, nil)
 	if err != nil {
 		t.Fatalf("buildCommand failed: %v", err)
 	}

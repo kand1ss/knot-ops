@@ -11,6 +11,7 @@ import (
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/task"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/supervisor/runtime"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/values"
@@ -79,6 +80,22 @@ func newFakeRegistry() *fakeRegistry {
 	}
 }
 
+func newLogManager(t *testing.T) *logs.Manager {
+	t.Helper()
+
+	sink, err := logs.NewMemorySink(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := logs.NewManager(sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return m
+}
+
 func (r *fakeRegistry) Get(_ values.WorkspaceID, n values.ServiceName) (registry.ServiceHandle, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -118,7 +135,7 @@ type fakeRuntime struct {
 	onStart   func(domain.ServiceSpec) error // optional hook, set before Execute
 }
 
-func (r *fakeRuntime) Start(_ context.Context, spec domain.ServiceSpec) (runtime.RunHandle, error) {
+func (r *fakeRuntime) Start(_ context.Context, spec domain.ServiceSpec, std *logs.Session) (runtime.RunHandle, error) {
 	r.j.add("start:" + string(spec.Name))
 	if r.onStart != nil {
 		if err := r.onStart(spec); err != nil {
@@ -159,10 +176,11 @@ func newHarness(t *testing.T) *harness {
 	t.Helper()
 	j := &journal{}
 	reg := newFakeRegistry()
+	log := newLogManager(t)
 	rt := &fakeRuntime{j: j, started: map[values.ServiceName]*fakeHandle{}, failStart: map[values.ServiceName]error{}}
 	lock := core.NewWorkspaceLock()
 	h := &harness{t: t, taskID: values.NewTaskID(), wsID: values.NewWorkspaceId(), lock: lock, reg: reg, rt: rt, j: j,
-		runner: NewRunner(nil, lock, rt)}
+		runner: NewRunner(reg, lock, rt, log, t.Context())}
 	h.execCtx, h.execCancel = context.WithCancel(context.Background())
 	h.callerCtx, h.callerCancel = context.WithCancel(context.Background())
 	t.Cleanup(func() { h.execCancel(); h.callerCancel() })

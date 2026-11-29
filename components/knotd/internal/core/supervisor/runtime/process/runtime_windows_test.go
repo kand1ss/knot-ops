@@ -57,8 +57,9 @@ func TestProcessRuntime_Stop_DoesNotOrphanRealPayload(t *testing.T) {
 
 	pidFile := filepath.Join(t.TempDir(), "payload.pid")
 	spec := helperSpecWithPID("MODE_SLEEP", pidFile)
-
-	handle, err := rt.Start(ctx, spec)
+	std := newStd(t, spec.Name)
+	handle, err := rt.Start(ctx, spec, std.session)
+	std.session.Commit(err == nil)
 	if err != nil {
 		t.Fatalf("failed to start process: %v", err)
 	}

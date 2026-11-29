@@ -29,6 +29,8 @@ type fakeHandle struct {
 	code     atomic.Int32
 	inspects atomic.Int64
 	inspErr  atomic.Pointer[error]
+	logs     atomic.Int32
+	logsErr  atomic.Pointer[error]
 }
 
 func newFake(alive bool) *fakeHandle {
@@ -54,6 +56,13 @@ func (f *fakeHandle) Inspect(context.Context) (runtime.Status, error) {
 		st.ExitCode = &c
 	}
 	return st, nil
+}
+func (f *fakeHandle) DrainLogs() error {
+	f.logs.Add(1)
+	if p := f.logsErr.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // ---------- harness ----------
@@ -433,6 +442,9 @@ func (b *blockingHandle) Inspect(ctx context.Context) (runtime.Status, error) {
 	case <-b.release:
 		return runtime.Status{Alive: true}, nil
 	}
+}
+func (b *blockingHandle) DrainLogs() error {
+	return nil
 }
 
 // ---------- cancellation ----------

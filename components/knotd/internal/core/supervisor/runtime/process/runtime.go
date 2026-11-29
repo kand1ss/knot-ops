@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/supervisor/runtime"
 )
 
@@ -36,12 +37,17 @@ type instance struct {
 	pid       int
 	startedAt time.Time
 	proc      *os.Process
+	logS      *logs.Session
 	container processContainer
 
 	mu       sync.Mutex
 	exited   bool
 	exitCode *int32
-	done     chan struct{}
+
+	logDrainOnce sync.Once
+	logDrainErr  error
+
+	done chan struct{}
 }
 
 func (i *instance) ID() string {
@@ -66,6 +72,36 @@ func (i *instance) snapshot() (exited bool, code *int32) {
 	return i.exited, i.exitCode
 }
 
+const logDrainTimeout = 5 * time.Second
+
+func (i *instance) waitForLogs() error {
+	if i.logS == nil {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		logDrainTimeout,
+	)
+	defer cancel()
+
+	select {
+	case <-i.logS.Drained:
+		return i.logS.Err()
+
+	case <-ctx.Done():
+		i.logS.ForceClose()
+
+		// ForceClose must unblock both pump goroutines.
+		<-i.logS.Drained
+
+		return errors.Join(
+			fmt.Errorf("process runtime: log drain timeout for pid %d", i.pid),
+			i.logS.Err(),
+		)
+	}
+}
+
 // Stop is idempotent and safe to call concurrently with the reaper
 // goroutine and with itself. ctx is expected to be the daemon's own
 // lifetime context: if the daemon is force-shutting-down, ctx cancellation
@@ -73,14 +109,22 @@ func (i *instance) snapshot() (exited bool, code *int32) {
 // the grace timeout from ctx via context.WithTimeout rather than racing
 // ctx.Done() against an independent time.After, which was the previous
 // (wrong) approach.
-func (i *instance) Stop(ctx context.Context, grace time.Duration) error {
+func (i *instance) Stop(
+	ctx context.Context,
+	grace time.Duration,
+) error {
 	if exited, _ := i.snapshot(); exited {
-		return nil
+		return i.DrainLogs()
 	}
 
 	if grace > 0 {
-		if err := terminateGraceful(i.proc, i.container); err != nil && !isProcessDone(err) {
-			return fmt.Errorf("process runtime: graceful terminate failed for pid %d: %w", i.pid, err)
+		if err := terminateGraceful(i.proc, i.container); err != nil &&
+			!isProcessDone(err) {
+			return fmt.Errorf(
+				"process runtime: graceful terminate failed for pid %d: %w",
+				i.pid,
+				err,
+			)
 		}
 
 		gctx, cancel := context.WithTimeout(ctx, grace)
@@ -88,20 +132,25 @@ func (i *instance) Stop(ctx context.Context, grace time.Duration) error {
 
 		select {
 		case <-i.done:
-			return nil
+			return i.DrainLogs()
+
 		case <-gctx.Done():
-			if ctx.Err() != nil && !errors.Is(gctx.Err(), context.DeadlineExceeded) {
-				// Parent (daemon) context was cancelled, not just the grace
-				// timeout — the caller is shutting down, not asking us to
-				// escalate. Propagate rather than force-kill on their behalf.
+			if ctx.Err() != nil &&
+				!errors.Is(gctx.Err(), context.DeadlineExceeded) {
+				// Daemon shutdown interrupted graceful termination.
 				return ctx.Err()
 			}
-			// Grace period elapsed on its own terms — fall through to force kill.
+			// Grace period elapsed. Escalate to force kill.
 		}
 	}
 
-	if err := killForceful(i.proc, i.container); err != nil && !isProcessDone(err) {
-		return fmt.Errorf("process runtime: force kill failed for pid %d: %w", i.pid, err)
+	if err := killForceful(i.proc, i.container); err != nil &&
+		!isProcessDone(err) {
+		return fmt.Errorf(
+			"process runtime: force kill failed for pid %d: %w",
+			i.pid,
+			err,
+		)
 	}
 
 	fctx, cancel := context.WithTimeout(ctx, forceKillTimeout)
@@ -109,11 +158,16 @@ func (i *instance) Stop(ctx context.Context, grace time.Duration) error {
 
 	select {
 	case <-i.done:
-		return nil
+		return i.DrainLogs()
+
 	case <-fctx.Done():
 		if errors.Is(fctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("process runtime: pid %d did not exit after SIGKILL", i.pid)
+			return fmt.Errorf(
+				"process runtime: pid %d did not exit after SIGKILL",
+				i.pid,
+			)
 		}
+
 		return ctx.Err()
 	}
 }
@@ -132,6 +186,14 @@ func (i *instance) Inspect(_ context.Context) (runtime.Status, error) {
 	}, nil
 }
 
+func (h *instance) DrainLogs() error {
+	h.logDrainOnce.Do(func() {
+		h.logDrainErr = h.waitForLogs()
+	})
+
+	return h.logDrainErr
+}
+
 // Runtime is stateless: it holds no per-service state, it only
 // knows how to construct instances. All lifecycle state lives in instance.
 type Runtime struct{}
@@ -140,7 +202,7 @@ func NewProcessRuntime() *Runtime {
 	return &Runtime{}
 }
 
-func (r *Runtime) Start(ctx context.Context, service domain.ServiceSpec) (runtime.RunHandle, error) {
+func (r *Runtime) Start(ctx context.Context, service domain.ServiceSpec, std *logs.Session) (runtime.RunHandle, error) {
 	if strings.TrimSpace(service.Command) == "" {
 		return nil, fmt.Errorf("%w: service %q", ErrEmptyCommand, service.Name)
 	}
@@ -162,7 +224,7 @@ func (r *Runtime) Start(ctx context.Context, service domain.ServiceSpec) (runtim
 		return nil, fmt.Errorf("process runtime: start aborted for service %q: %w", service.Name, err)
 	}
 
-	cmd, err := buildCommand(service)
+	cmd, err := buildCommand(service, std.Stdio)
 	if err != nil {
 		return nil, fmt.Errorf("process runtime: failed to build command for service %q: %w", service.Name, err)
 	}
@@ -199,6 +261,7 @@ func (r *Runtime) Start(ctx context.Context, service domain.ServiceSpec) (runtim
 		pid:       cmd.Process.Pid,
 		startedAt: time.Now(),
 		proc:      cmd.Process,
+		logS:      std,
 		container: container,
 		done:      make(chan struct{}),
 	}

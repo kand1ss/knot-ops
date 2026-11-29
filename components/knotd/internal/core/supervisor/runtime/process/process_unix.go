@@ -9,8 +9,10 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	shellquote "github.com/kballard/go-shellquote"
 )
 
@@ -22,7 +24,7 @@ import (
 //
 // It also sets SysProcAttr.Setpgid = true to isolate the service in its own process
 // group, protecting it from terminal signals (SIGINT/SIGTERM) sent to the parent daemon.
-func buildCommand(service domain.ServiceSpec) (*exec.Cmd, error) {
+func buildCommand(service domain.ServiceSpec, std *logs.Stdio) (*exec.Cmd, error) {
 	if strings.TrimSpace(service.Command) == "" {
 		return nil, fmt.Errorf("command cannot be empty or whitespace-only")
 	}
@@ -38,6 +40,11 @@ func buildCommand(service domain.ServiceSpec) (*exec.Cmd, error) {
 
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Dir = service.Directory
+	if std != nil {
+		cmd.Stdout = std.Stdout
+		cmd.Stderr = std.Stderr
+	}
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = mergeEnv(os.Environ(), service.Env)
 
 	// New process group: isolates the child from the daemon's own
@@ -45,9 +52,6 @@ func buildCommand(service domain.ServiceSpec) (*exec.Cmd, error) {
 	// group must not reach services it manages — Stop() is the only
 	// sanctioned termination path).
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	cmd.Stdout = nil
-	cmd.Stderr = nil
 	cmd.Stdin = nil
 
 	return cmd, nil

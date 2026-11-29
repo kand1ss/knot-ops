@@ -11,6 +11,7 @@ import (
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/task"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/hashing"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/supervisor/runtime"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/values"
@@ -37,18 +38,24 @@ type Runner struct {
 	rtRegistry registry.RuntimeRegistry
 	wsLock     *core.WorkspaceLock
 	runtime    runtime.Runtime
+	logsM      *logs.Manager
 	logger     *slog.Logger
+	rootCtx    context.Context
 }
 
 func NewRunner(
 	rtRegistry registry.RuntimeRegistry,
 	wsLock *core.WorkspaceLock,
 	runtime runtime.Runtime,
+	logsM *logs.Manager,
+	rootCtx context.Context,
 ) Runner {
 	return Runner{
 		rtRegistry: rtRegistry,
 		wsLock:     wsLock,
 		runtime:    runtime,
+		logsM:      logsM,
+		rootCtx:    rootCtx,
 		logger:     slog.Default().With("component", "runner"),
 	}
 }
@@ -178,9 +185,21 @@ func (r *Runner) startUnit(ctx context.Context, taskID values.TaskID, wsID value
 		return false
 	}
 
+	sess, err := r.logsM.Open(r.rootCtx, wsID, u.service)
+	if err != nil {
+		st.failed.Add(1)
+		em.emit(failedEvent(taskID, u, err,
+			fmt.Sprintf("an internal error occurred while starting service %q", u.service),
+			"check the daemon logs",
+		))
+		return false
+	}
+
 	beforeStart := time.Now()
-	handle, err := r.runtime.Start(ctx, u.spec)
+	handle, err := r.runtime.Start(ctx, u.spec, sess)
 	uptime := time.Since(beforeStart)
+
+	sess.Commit(err == nil)
 
 	if err != nil {
 		st.failed.Add(1)

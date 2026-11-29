@@ -6,7 +6,50 @@ import (
 	"testing"
 
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/values"
 )
+
+type testStdio struct {
+	stdio   *logs.Stdio
+	session *logs.Session
+	sink    *logs.MemorySink
+}
+
+func newStd(
+	t *testing.T,
+	service values.ServiceName,
+) *testStdio {
+	t.Helper()
+
+	sink, err := logs.NewMemorySink(100)
+	if err != nil {
+		t.Fatal(err)
+		return nil
+	}
+
+	manager, err := logs.NewManager(sink)
+	if err != nil {
+		t.Fatal(err)
+		return nil
+	}
+
+	session, err := manager.Open(
+		t.Context(),
+		values.NewWorkspaceId(),
+		service,
+	)
+	if err != nil {
+		t.Fatal(err)
+		return nil
+	}
+
+	return &testStdio{
+		stdio:   session.Stdio,
+		session: session,
+		sink:    sink,
+	}
+}
 
 func TestBuildCommand_Unix_EmptyArgsRegression(t *testing.T) {
 	tests := []struct {
@@ -33,8 +76,10 @@ func TestBuildCommand_Unix_EmptyArgsRegression(t *testing.T) {
 				Name:    "test-service",
 				Command: tt.command,
 			}
+			std := newStd(t, svc.Name)
 
-			cmd, err := buildCommand(svc)
+			cmd, err := buildCommand(svc, std.stdio)
+			std.session.Commit(err == nil)
 			if err == nil {
 				t.Fatalf("expected error when len(args) == 0 for command %q, got nil (cmd: %v)", tt.command, cmd)
 			}
@@ -51,8 +96,10 @@ func TestBuildCommand_Unix_InvalidSyntax(t *testing.T) {
 		Name:    "test-service",
 		Command: `echo "unclosed string`,
 	}
+	std := newStd(t, svc.Name)
 
-	cmd, err := buildCommand(svc)
+	cmd, err := buildCommand(svc, std.stdio)
+	std.session.Commit(err == nil)
 	if err == nil {
 		t.Fatalf("expected shellquote parsing error, got nil")
 	}
@@ -68,8 +115,10 @@ func TestBuildCommand_Unix_Success(t *testing.T) {
 		Directory: "/tmp",
 		Env:       map[string]string{"FOO": "BAR"},
 	}
+	std := newStd(t, svc.Name)
 
-	cmd, err := buildCommand(svc)
+	cmd, err := buildCommand(svc, std.stdio)
+	std.session.Commit(err == nil)
 	if err != nil {
 		t.Fatalf("unexpected error building command: %v", err)
 	}
