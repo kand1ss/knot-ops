@@ -98,8 +98,12 @@ func TestHelperProcess(t *testing.T) {
 			panic(fmt.Sprintf("write stderr: %v", err))
 		}
 
-		// Keep the process alive so the test verifies live log capture,
-		// not only draining after process termination.
+		if readyFile != "" {
+			if err := os.WriteFile(readyFile, []byte("ready"), 0o644); err != nil {
+				panic(fmt.Sprintf("write ready file: %v", err))
+			}
+		}
+
 		select {}
 
 	case "MODE_WRITE_AND_EXIT":
@@ -624,7 +628,11 @@ func TestProcessRuntime_Stop_LogSessionDrained(t *testing.T) {
 	}
 }
 
-func TestProcessRuntime_Stop_LogSessionFlushesRemainingOutput(t *testing.T) {
+func TestProcessRuntime_Stop_GracefulTerminationFlushesRemainingOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows runtime uses forceful process termination")
+	}
+
 	t.Parallel()
 
 	rt := process.NewProcessRuntime()
@@ -658,6 +666,46 @@ func TestProcessRuntime_Stop_LogSessionFlushesRemainingOutput(t *testing.T) {
 	assertLogRecords(t, std.sink, map[logs.Stream]string{
 		logs.StreamStdout: "final-stdout-marker",
 		logs.StreamStderr: "final-stderr-marker",
+	})
+}
+
+func TestProcessRuntime_Stop_LogSessionDrainsOutputAfterForcefulTermination(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific forceful termination test")
+	}
+
+	t.Parallel()
+
+	rt := process.NewProcessRuntime()
+
+	readyFile := filepath.Join(t.TempDir(), "ready")
+	spec := helperSpecWithReady("MODE_WRITE_AND_WAIT", readyFile)
+
+	ctx := t.Context()
+	std := newStd(t, spec.Name)
+
+	handle, err := rt.Start(ctx, spec, std.session)
+	std.session.Commit(err == nil)
+
+	if err != nil {
+		t.Fatalf("failed to start process: %v", err)
+	}
+
+	waitForHelperReady(t, readyFile)
+
+	if err := handle.Stop(ctx, 5*time.Second); err != nil {
+		t.Fatalf("failed to stop process: %v", err)
+	}
+
+	select {
+	case <-std.session.Drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session was not drained after process termination")
+	}
+
+	assertLogRecords(t, std.sink, map[logs.Stream]string{
+		logs.StreamStdout: "start-stdout-marker",
+		logs.StreamStderr: "start-stderr-marker",
 	})
 }
 
