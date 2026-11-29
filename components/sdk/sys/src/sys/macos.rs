@@ -57,11 +57,9 @@ impl MacosProcessHandle {
 
             Err(ProcessError::NotRunning) => Err(ProcessError::NotRunning),
 
-            Err(ProcessError::Io(error))
-            if error.kind() == io::ErrorKind::NotFound =>
-                {
-                    Err(ProcessError::NotRunning)
-                }
+            Err(ProcessError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                Err(ProcessError::NotRunning)
+            }
 
             Err(error) => Err(error),
         }
@@ -91,11 +89,7 @@ impl MacosProcessHandle {
 
             Err(ProcessError::NotRunning) => Ok(false),
 
-            Err(ProcessError::Io(error))
-            if error.kind() == io::ErrorKind::NotFound =>
-                {
-                    Ok(false)
-                }
+            Err(ProcessError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
 
             Err(error) => Err(error),
         }
