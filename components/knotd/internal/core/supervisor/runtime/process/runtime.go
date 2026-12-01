@@ -15,10 +15,13 @@ import (
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/supervisor/runtime"
 )
 
-var ErrEmptyCommand = errors.New("process runtime: service command is empty")
-var ErrDirectoryIsFile = errors.New("process runtime: working directory is not a directory")
+var (
+	ErrEmptyCommand    = errors.New("process runtime: service command is empty")
+	ErrDirectoryIsFile = errors.New("process runtime: working directory is not a directory")
+	ErrNilLogSession   = errors.New("process runtime: log session is nil")
+)
 
-const forceKillTimeout = 5 * time.Second
+const ForceKillTimeout = 5 * time.Second
 
 // processContainer is an opaque, platform-specific handle for whatever
 // mechanism a platform uses to bound a service's whole process tree, not
@@ -135,10 +138,9 @@ func (i *instance) Stop(
 			return i.DrainLogs()
 
 		case <-gctx.Done():
-			if ctx.Err() != nil &&
-				!errors.Is(gctx.Err(), context.DeadlineExceeded) {
+			if err := ctx.Err(); err != nil {
 				// Daemon shutdown interrupted graceful termination.
-				return ctx.Err()
+				return err
 			}
 			// Grace period elapsed. Escalate to force kill.
 		}
@@ -153,7 +155,7 @@ func (i *instance) Stop(
 		)
 	}
 
-	fctx, cancel := context.WithTimeout(ctx, forceKillTimeout)
+	fctx, cancel := context.WithTimeout(ctx, ForceKillTimeout)
 	defer cancel()
 
 	select {
@@ -161,14 +163,14 @@ func (i *instance) Stop(
 		return i.DrainLogs()
 
 	case <-fctx.Done():
-		if errors.Is(fctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf(
-				"process runtime: pid %d did not exit after SIGKILL",
-				i.pid,
-			)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
-		return ctx.Err()
+		return fmt.Errorf(
+			"process runtime: pid %d did not exit after SIGKILL",
+			i.pid,
+		)
 	}
 }
 
@@ -203,6 +205,10 @@ func NewProcessRuntime() *Runtime {
 }
 
 func (r *Runtime) Start(ctx context.Context, service domain.ServiceSpec, std *logs.Session) (runtime.RunHandle, error) {
+	if std == nil {
+		return nil, ErrNilLogSession
+	}
+
 	if strings.TrimSpace(service.Command) == "" {
 		return nil, fmt.Errorf("%w: service %q", ErrEmptyCommand, service.Name)
 	}
