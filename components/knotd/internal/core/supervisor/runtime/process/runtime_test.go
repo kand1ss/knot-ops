@@ -928,7 +928,7 @@ func TestProcessRuntime_DrainLogs_ConcurrentCalls(t *testing.T) {
 	}
 }
 
-func TestProcessRuntime_Stop_ConcurrentWithNaturalExit(t *testing.T) {
+func TestProcessRuntime_Stop_ConcurrentAfterNaturalExit(t *testing.T) {
 	t.Parallel()
 
 	rt := process.NewProcessRuntime()
@@ -946,6 +946,23 @@ func TestProcessRuntime_Stop_ConcurrentWithNaturalExit(t *testing.T) {
 	}
 
 	waitForHelperReady(t, readyFile)
+
+	exited := waitUntil(
+		2*time.Second,
+		5*time.Millisecond,
+		func() bool {
+			status, err := handle.Inspect(t.Context())
+			if err != nil {
+				return false
+			}
+
+			return !status.Alive
+		},
+	)
+
+	if !exited {
+		t.Fatal("process did not exit naturally")
+	}
 
 	const callers = 10
 
