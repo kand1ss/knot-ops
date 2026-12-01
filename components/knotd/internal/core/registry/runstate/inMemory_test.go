@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -52,6 +51,67 @@ func makeHandle(id values.WorkspaceID, name string, h *mockRunHandle) registry.S
 		Service:   values.ServiceName(name),
 		Handle:    h,
 		Hash:      hashing.Hash{},
+	}
+}
+
+func makeHashedHandle(
+	id values.WorkspaceID,
+	name string,
+	runID string,
+	hashByte byte,
+) registry.ServiceHandle {
+	h := makeHandle(id, name, &mockRunHandle{id: runID})
+	h.Hash[0] = hashByte
+	return h
+}
+
+func assertHandleSet(
+	t *testing.T,
+	got []registry.ServiceHandle,
+	want ...registry.ServiceHandle,
+) {
+	t.Helper()
+
+	type handleKey struct {
+		workspace values.WorkspaceID
+		service   values.ServiceName
+	}
+
+	if len(got) != len(want) {
+		t.Fatalf("expected %d handles, got %d", len(want), len(got))
+	}
+
+	remaining := make(map[handleKey]registry.ServiceHandle, len(got))
+
+	for _, h := range got {
+		key := handleKey{
+			workspace: h.Workspace,
+			service:   h.Service,
+		}
+
+		if _, exists := remaining[key]; exists {
+			t.Fatalf("duplicate handle in result: workspace=%s service=%s",
+				h.Workspace, h.Service)
+		}
+
+		remaining[key] = h
+	}
+
+	for _, expected := range want {
+		key := handleKey{
+			workspace: expected.Workspace,
+			service:   expected.Service,
+		}
+
+		actual, exists := remaining[key]
+		if !exists {
+			t.Errorf("missing handle: workspace=%s service=%s",
+				expected.Workspace, expected.Service)
+			continue
+		}
+
+		assertHandleEqual(t, expected, actual)
+		delete(remaining, key)
 	}
 }
 
@@ -392,33 +452,239 @@ func TestInMemoryRuntimeRegistry_ListAndListAll(t *testing.T) {
 	_ = r.Register(h3)
 
 	t.Run("List specific workspace", func(t *testing.T) {
-		list := r.List(id1)
-		if len(list) != 2 {
-			t.Fatalf("expected 2 handles in ws1, got %d", len(list))
-		}
-
-		names := []string{string(list[0].Service), string(list[1].Service)}
-		slices.Sort(names)
-		if names[0] != "svc1" || names[1] != "svc2" {
-			t.Errorf("unexpected services in ws1: %v", names)
-		}
+		assertHandleSet(t, r.List(id1), h1, h2)
 	})
 
 	t.Run("ListAll across all workspaces", func(t *testing.T) {
-		all := r.ListAll()
-		if len(all) != 3 {
-			t.Fatalf("expected 3 handles total, got %d", len(all))
+		assertHandleSet(t, r.ListAll(), h1, h2, h3)
+	})
+
+	t.Run("List returns nil for missing workspace", func(t *testing.T) {
+		if got := r.List(values.NewWorkspaceId()); got != nil {
+			t.Errorf("expected nil, got %+v", got)
+		}
+	})
+}
+
+func TestInMemoryRuntimeRegistry_WorkspaceHash(t *testing.T) {
+	r := NewInMemoryRuntimeRegistry()
+
+	t.Run("missing workspace", func(t *testing.T) {
+		got, ok := r.WorkspaceHash(values.NewWorkspaceId())
+
+		if ok {
+			t.Fatal("expected false for missing workspace")
+		}
+
+		if got != (hashing.Hash{}) {
+			t.Errorf("expected zero hash, got %v", got)
 		}
 	})
 
-	t.Run("ListHashes specific workspace", func(t *testing.T) {
-		list := r.ListHashes(id1)
-		if len(list) != 2 {
-			t.Fatalf("expected 2 entries in ws1, got %d", len(list))
+	id := values.NewWorkspaceId()
+
+	// Empty workspace is not normally reachable through public operations:
+	// Remove prunes empty workspace entries.
+	// Seed it directly to cover the defensive empty-map branch.
+	r.mu.Lock()
+	r.byWorkspace[id] = make(map[values.ServiceName]registry.ServiceHandle)
+	r.mu.Unlock()
+
+	t.Run("empty workspace", func(t *testing.T) {
+		got, ok := r.WorkspaceHash(id)
+
+		if ok {
+			t.Fatal("expected false for empty workspace")
 		}
 
-		if h1.Hash != list[h1.Service] {
-			t.Fatalf("expected %q hash in ws1, got %q", h1.Hash, list[h1.Service])
+		if got != (hashing.Hash{}) {
+			t.Errorf("expected zero hash, got %v", got)
+		}
+	})
+
+	h1 := makeHashedHandle(id, "api", "h1", 1)
+	h2 := makeHashedHandle(id, "database", "h2", 2)
+
+	if err := r.Register(h1); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register(h2); err != nil {
+		t.Fatal(err)
+	}
+
+	otherID := values.NewWorkspaceId()
+	other := makeHashedHandle(otherID, "redis", "h3", 3)
+
+	if err := r.Register(other); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("combined hash", func(t *testing.T) {
+		got, ok := r.WorkspaceHash(id)
+		if !ok {
+			t.Fatal("expected workspace hash to exist")
+		}
+
+		want := hashing.Combine(map[values.ServiceName]hashing.Hash{
+			h1.Service: h1.Hash,
+			h2.Service: h2.Hash,
+		})
+
+		if got != want {
+			t.Errorf("WorkspaceHash() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("workspace isolation", func(t *testing.T) {
+		got, ok := r.WorkspaceHash(otherID)
+		if !ok {
+			t.Fatal("expected other workspace hash to exist")
+		}
+
+		want := hashing.Combine(map[values.ServiceName]hashing.Hash{
+			other.Service: other.Hash,
+		})
+
+		if got != want {
+			t.Errorf("WorkspaceHash() = %v, want %v", got, want)
+		}
+	})
+}
+
+func TestInMemoryRuntimeRegistry_Snapshot(t *testing.T) {
+	r := NewInMemoryRuntimeRegistry()
+
+	t.Run("missing workspace", func(t *testing.T) {
+		_, ok := r.Snapshot(values.NewWorkspaceId())
+
+		if ok {
+			t.Fatal("expected false for missing workspace")
+		}
+	})
+
+	id := values.NewWorkspaceId()
+
+	r.mu.Lock()
+	r.byWorkspace[id] = make(map[values.ServiceName]registry.ServiceHandle)
+	r.mu.Unlock()
+
+	t.Run("empty workspace", func(t *testing.T) {
+		_, ok := r.Snapshot(id)
+
+		if ok {
+			t.Fatal("expected false for empty workspace")
+		}
+	})
+
+	h1 := makeHashedHandle(id, "api", "h1", 1)
+	h2 := makeHashedHandle(id, "database", "h2", 2)
+
+	if err := r.Register(h1); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register(h2); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, ok := r.Snapshot(id)
+	if !ok {
+		t.Fatal("expected snapshot to exist")
+	}
+
+	t.Run("workspace identity", func(t *testing.T) {
+		if snapshot.Workspace != id {
+			t.Errorf("workspace = %v, want %v", snapshot.Workspace, id)
+		}
+	})
+
+	t.Run("handles", func(t *testing.T) {
+		assertHandleSet(t, snapshot.Handles, h1, h2)
+	})
+
+	t.Run("combined hash", func(t *testing.T) {
+		want := hashing.Combine(map[values.ServiceName]hashing.Hash{
+			h1.Service: h1.Hash,
+			h2.Service: h2.Hash,
+		})
+
+		if snapshot.Hash != want {
+			t.Errorf("snapshot hash = %v, want %v", snapshot.Hash, want)
+		}
+	})
+}
+
+func TestInMemoryRuntimeRegistry_ListHashes(t *testing.T) {
+	r := NewInMemoryRuntimeRegistry()
+
+	t.Run("missing workspace", func(t *testing.T) {
+		got := r.ListHashes(values.NewWorkspaceId())
+
+		if got != nil {
+			t.Errorf("expected nil, got %v", got)
+		}
+	})
+
+	id := values.NewWorkspaceId()
+
+	r.mu.Lock()
+	r.byWorkspace[id] = make(map[values.ServiceName]registry.ServiceHandle)
+	r.mu.Unlock()
+
+	t.Run("empty workspace", func(t *testing.T) {
+		got := r.ListHashes(id)
+
+		if got == nil {
+			t.Fatal("expected non-nil empty map")
+		}
+
+		if len(got) != 0 {
+			t.Errorf("expected empty map, got %v", got)
+		}
+	})
+
+	h1 := makeHashedHandle(id, "api", "h1", 1)
+	h2 := makeHashedHandle(id, "database", "h2", 2)
+
+	if err := r.Register(h1); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register(h2); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("returns all service hashes", func(t *testing.T) {
+		got := r.ListHashes(id)
+
+		if len(got) != 2 {
+			t.Fatalf("expected 2 hashes, got %d", len(got))
+		}
+
+		if got[h1.Service] != h1.Hash {
+			t.Errorf("api hash mismatch")
+		}
+
+		if got[h2.Service] != h2.Hash {
+			t.Errorf("database hash mismatch")
+		}
+	})
+
+	t.Run("returned map is independent", func(t *testing.T) {
+		got := r.ListHashes(id)
+
+		var replacement hashing.Hash
+		replacement[0] = 99
+
+		got[h1.Service] = replacement
+		delete(got, h2.Service)
+
+		original := r.ListHashes(id)
+
+		if original[h1.Service] != h1.Hash {
+			t.Error("modifying returned map affected registry state")
+		}
+
+		if original[h2.Service] != h2.Hash {
+			t.Error("deleting from returned map affected registry state")
 		}
 	})
 }
@@ -522,4 +788,85 @@ func TestInMemoryRuntimeRegistry_Concurrency(t *testing.T) {
 		close(stop)
 		wg.Wait()
 	})
+}
+
+func TestInMemoryRuntimeRegistry_SnapshotConsistency(t *testing.T) {
+	r := NewInMemoryRuntimeRegistry()
+	id := values.NewWorkspaceId()
+
+	const services = 200
+
+	start := make(chan struct{})
+	done := make(chan error, 1)
+
+	go func() {
+		<-start
+
+		for i := range services {
+			name := fmt.Sprintf("svc-%d", i)
+			h := makeHashedHandle(id, name, name, byte(i+1))
+
+			if err := r.Register(h); err != nil {
+				done <- err
+				return
+			}
+		}
+
+		done <- nil
+	}()
+
+	close(start)
+
+	for {
+		snapshot, ok := r.Snapshot(id)
+
+		if ok {
+			pairs := make(map[values.ServiceName]hashing.Hash, len(snapshot.Handles))
+
+			for _, h := range snapshot.Handles {
+				pairs[h.Service] = h.Hash
+			}
+
+			if len(pairs) != len(snapshot.Handles) {
+				t.Fatal("snapshot contains duplicate services")
+			}
+
+			want := hashing.Combine(pairs)
+
+			if snapshot.Hash != want {
+				t.Fatalf(
+					"inconsistent snapshot: hash=%v, calculated=%v",
+					snapshot.Hash,
+					want,
+				)
+			}
+
+			if snapshot.Workspace != id {
+				t.Fatalf("unexpected workspace: %v", snapshot.Workspace)
+			}
+		}
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Verify the final state as well.
+			snapshot, ok := r.Snapshot(id)
+			if !ok || len(snapshot.Handles) != services {
+				t.Fatalf(
+					"expected %d handles in final snapshot, got %d (ok=%v)",
+					services,
+					len(snapshot.Handles),
+					ok,
+				)
+			}
+
+			return
+
+		default:
+			time.Sleep(time.Microsecond)
+		}
+	}
 }
