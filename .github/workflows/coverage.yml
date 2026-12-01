@@ -32,7 +32,8 @@ jobs:
         with:
           filters: |
             rust:
-              - 'Cargo.toml'
+              - '**/Cargo.toml'
+              - '**/*.snap'
               - 'Cargo.lock'
               - '**/*.rs'
               - 'proto/**'
