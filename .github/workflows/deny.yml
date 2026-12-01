@@ -22,6 +22,10 @@ jobs:
     name: Go Dependency Audit
     runs-on: ubuntu-latest
 
+    defaults:
+      run:
+        working-directory: components/knotd
+
     steps:
       - uses: actions/checkout@v7
 
