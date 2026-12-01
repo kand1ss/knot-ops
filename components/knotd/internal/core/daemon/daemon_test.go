@@ -60,13 +60,6 @@ func init() { slog.SetDefault(slog.New(slog.DiscardHandler)) }
 // Fakes
 // ---------------------------------------------------------------------------
 
-// svcSpec is a declarative service description consumed by newManifest.
-type svcSpec struct {
-	name string
-	cmd  string
-	deps []string
-}
-
 func svc(name string, deps ...string) domain.ServiceSpec {
 	depsM := make([]values.ServiceName, 0, len(deps))
 	for _, d := range deps {
