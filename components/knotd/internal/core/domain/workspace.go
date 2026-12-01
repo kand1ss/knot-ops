@@ -40,12 +40,12 @@ func (w *WorkspaceManifest) Append(service ServiceSpec) {
 }
 
 func (w *WorkspaceManifest) Get(name values.ServiceName) (ServiceSpec, error) {
-	for _, service := range w.services {
-		if service.Name == name {
-			return service, nil
-		}
+	service, ok := w.services[name]
+	if !ok {
+		return ServiceSpec{}, ErrServiceNotInManifest{Service: name}
 	}
-	return ServiceSpec{}, ErrServiceNotInManifest{Service: name}
+
+	return service, nil
 }
 
 func (w *WorkspaceManifest) SpecWaves(waves [][]values.ServiceName) ([][]ServiceSpec, error) {
