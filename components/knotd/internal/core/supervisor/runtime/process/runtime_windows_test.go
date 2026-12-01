@@ -83,6 +83,64 @@ func TestProcessRuntime_Stop_DoesNotOrphanRealPayload(t *testing.T) {
 	}
 }
 
+func TestProcessRuntime_Stop_ParentContextDeadlineExceeded(t *testing.T) {
+	t.Parallel()
+
+	rt := process.NewProcessRuntime()
+
+	readyFile := filepath.Join(t.TempDir(), "ready")
+	spec := helperSpecWithReady("MODE_IGNORE_TERM", readyFile)
+	std := newStd(t, spec.Name)
+
+	handle, err := rt.Start(context.Background(), spec, std.session)
+	std.session.Commit(err == nil)
+
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(
+			context.Background(),
+			5*time.Second,
+		)
+		defer cancel()
+
+		if err := handle.Stop(ctx, 0); err != nil {
+			t.Errorf("cleanup Stop() error = %v", err)
+		}
+	})
+
+	waitForHelperReady(t, readyFile)
+
+	// The parent deadline expires before the graceful timeout.
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		150*time.Millisecond,
+	)
+	defer cancel()
+
+	err = handle.Stop(ctx, 5*time.Second)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf(
+			"expected context.DeadlineExceeded, got %v",
+			err,
+		)
+	}
+
+	// Cancellation must interrupt graceful waiting, not silently
+	// escalate to force kill.
+	status, err := handle.Inspect(context.Background())
+	if err != nil {
+		t.Fatalf("Inspect() error = %v", err)
+	}
+
+	if !status.Alive {
+		t.Fatal("process should remain alive after interrupted graceful wait")
+	}
+}
+
 // processAlive reports whether pid refers to a still-running process, using
 // the same low-level Windows API os/exec itself relies on for process
 // bookkeeping (no extra dependency needed for this check).

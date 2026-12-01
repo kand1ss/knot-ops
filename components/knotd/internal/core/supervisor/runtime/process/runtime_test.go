@@ -736,6 +736,30 @@ func TestProcessRuntime_NaturalExit_LogSessionDrained(t *testing.T) {
 		t.Fatal("session was not drained after natural process exit")
 	}
 
+	exited := waitUntil(
+		2*time.Second,
+		10*time.Millisecond,
+		func() bool {
+			status, err := handle.Inspect(ctx)
+			if err != nil {
+				t.Errorf("Inspect() error = %v", err)
+				return false
+			}
+
+			return !status.Alive &&
+				status.ExitCode != nil &&
+				*status.ExitCode == 0
+		},
+	)
+
+	if !exited {
+		status, _ := handle.Inspect(ctx)
+		t.Fatalf(
+			"expected natural exit with code 0, got %+v",
+			status,
+		)
+	}
+
 	assertLogRecords(t, std.sink, map[logs.Stream]string{
 		logs.StreamStdout: "final-stdout-marker",
 		logs.StreamStderr: "final-stderr-marker",
@@ -1004,6 +1028,83 @@ func TestProcessRuntime_Stop_IdempotencyAndConcurrency(t *testing.T) {
 
 	if err := handle.Stop(ctx, 0); err != nil {
 		t.Errorf("repeated Stop() on stopped process returned error: %v", err)
+	}
+}
+
+func TestProcessRuntime_Stop_ImmediateForceKill(t *testing.T) {
+	t.Parallel()
+
+	rt := process.NewProcessRuntime()
+	spec := helperSpec("MODE_SLEEP")
+	std := newStd(t, spec.Name)
+
+	handle, err := rt.Start(context.Background(), spec, std.session)
+	std.session.Commit(err == nil)
+
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(
+			context.Background(),
+			5*time.Second,
+		)
+		defer cancel()
+
+		if err := handle.Stop(ctx, 0); err != nil {
+			t.Errorf("cleanup Stop() error = %v", err)
+		}
+	})
+
+	start := time.Now()
+
+	if err := handle.Stop(context.Background(), 0); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+
+	elapsed := time.Since(start)
+
+	if elapsed >= process.ForceKillTimeout {
+		t.Errorf(
+			"immediate force kill took unexpectedly long: %v",
+			elapsed,
+		)
+	}
+
+	status, err := handle.Inspect(context.Background())
+	if err != nil {
+		t.Fatalf("Inspect() error = %v", err)
+	}
+
+	if status.Alive {
+		t.Fatal("expected process to be terminated")
+	}
+
+	select {
+	case <-std.session.Drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("log session was not drained")
+	}
+}
+
+func TestProcessRuntime_Start_NilLogSession(t *testing.T) {
+	t.Parallel()
+
+	rt := process.NewProcessRuntime()
+
+	handle, err := rt.Start(
+		context.Background(),
+		helperSpec("MODE_SLEEP"),
+		nil,
+	)
+
+	if !errors.Is(err, process.ErrNilLogSession) {
+		t.Fatalf("expected ErrNilLogSession, got %v", err)
+	}
+
+	if handle != nil {
+		t.Fatal("expected nil handle")
 	}
 }
 
