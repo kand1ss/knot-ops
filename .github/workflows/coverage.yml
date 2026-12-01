@@ -3,7 +3,7 @@ name: Coverage
 on:
   push:
     branches:
-      - main
+      - '**'
   pull_request:
     branches:
       - main
@@ -70,7 +70,7 @@ jobs:
             --profile ci \
             --lcov --output-path lcov.info
 
-      - name: Upload Rust coverage
+      - name: Upload Rust coverage to Codecov
         if: ${{ !cancelled() }}
         uses: codecov/codecov-action@v7
         with:
@@ -79,7 +79,7 @@ jobs:
           flags: rust
           fail_ci_if_error: false
 
-      - name: Upload Rust test results
+      - name: Upload Rust test results to Codecov
         if: ${{ !cancelled() }}
         uses: codecov/codecov-action@v7
         with:
@@ -89,7 +89,7 @@ jobs:
           flags: rust
           fail_ci_if_error: false
 
-      - name: Publish Rust test results
+      - name: Publish Rust test results to Checks
         if: ${{ always() && !cancelled() }}
         uses: dorny/test-reporter@v3
         with:
@@ -97,6 +97,15 @@ jobs:
           path: target/nextest/ci/rust-junit.xml
           reporter: java-junit
           fail-on-error: false
+      
+      - name: Upload Rust JUnit artifact
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-junit-results
+          path: target/nextest/ci/rust-junit.xml
+          if-no-files-found: error
+          retention-days: 14
 
   go-coverage:
     name: Go Coverage
@@ -129,7 +138,7 @@ jobs:
             -covermode=atomic \
             ./...
 
-      - name: Upload Go coverage
+      - name: Upload Go coverage to Codecov
         if: ${{ !cancelled() }}
         uses: codecov/codecov-action@v7
         with:
@@ -138,7 +147,7 @@ jobs:
           flags: go
           fail_ci_if_error: false
 
-      - name: Upload Go test results
+      - name: Upload Go test results to Codecov
         if: ${{ !cancelled() }}
         uses: codecov/codecov-action@v7
         with:
@@ -148,7 +157,7 @@ jobs:
           flags: go
           fail_ci_if_error: false
 
-      - name: Publish Go test results
+      - name: Publish Go test results to Checks
         if: ${{ always() && !cancelled() }}
         uses: dorny/test-reporter@v3
         with:
@@ -156,4 +165,147 @@ jobs:
           path: components/knotd/test-results/go-junit.xml
           reporter: java-junit
           fail-on-error: false
+      
+      - name: Upload Go JUnit artifact
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: go-junit-results
+          path: components/knotd/test-results/go-junit.xml
+          if-no-files-found: error
+          retention-days: 14
 
+  update-test-badge:
+    name: Update Test Badges
+    needs:
+      - changes
+      - rust-coverage
+      - go-coverage
+    runs-on: ubuntu-latest
+
+    # Only update permanent badges after successful CI on main.
+    if: >-
+      ${{
+        always() &&
+        !cancelled() &&
+        github.event_name == 'push' &&
+        github.ref == 'refs/heads/main' &&
+        needs.changes.result == 'success' &&
+        (
+          needs.rust-coverage.result == 'success' ||
+          needs.rust-coverage.result == 'skipped'
+        ) &&
+        (
+          needs.go-coverage.result == 'success' ||
+          needs.go-coverage.result == 'skipped'
+        ) &&
+        (
+          needs.rust-coverage.result == 'success' ||
+          needs.go-coverage.result == 'success'
+        )
+      }}
+
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # Rust badge
+      - name: Download Rust JUnit
+        if: ${{ needs.rust-coverage.result == 'success' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: rust-junit-results
+          path: artifacts/rust
+
+      - name: Generate Rust test report
+        if: ${{ needs.rust-coverage.result == 'success' }}
+        id: rust-tests
+        uses: mikepenz/action-junit-report@v6
+        with:
+          report_paths: artifacts/rust/rust-junit.xml
+          detailed_summary: false
+          include_passed: true
+
+      - name: Generate Rust Tests SVG
+        if: ${{ needs.rust-coverage.result == 'success' }}
+        uses: emibcn/badge-action@v2.0.4
+        with:
+          label: Rust Tests
+          status: ${{ steps.rust-tests.outputs.total }}
+          color: brightgreen
+          path: badges/rust-tests.svg
+
+      # Go badge
+      - name: Download Go JUnit
+        if: ${{ needs.go-coverage.result == 'success' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: go-junit-results
+          path: artifacts/go
+
+      - name: Generate Go test report
+        if: ${{ needs.go-coverage.result == 'success' }}
+        id: go-tests
+        uses: mikepenz/action-junit-report@v6
+        with:
+          report_paths: artifacts/go/go-junit.xml
+          detailed_summary: false
+          include_passed: true
+
+      - name: Generate Go Tests SVG
+        if: ${{ needs.go-coverage.result == 'success' }}
+        uses: emibcn/badge-action@v2.0.4
+        with:
+          label: Go Tests
+          status: ${{ steps.go-tests.outputs.total }}
+          color: brightgreen
+          path: badges/go-tests.svg
+
+      # Create a single PR with whichever badges changed.
+      - name: Generate GitHub App Token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Create Pull Request
+        id: pr
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          base: main
+          branch: chore/badge-update
+          add-paths: |
+            badges/rust-tests.svg
+            badges/go-tests.svg
+          commit-message: 'chore(badge): update test badges'
+          title: 'chore(badge): update test badges'
+          body: 'Automated update of test badges after successful CI on main.'
+          sign-commits: true
+          delete-branch: true
+
+      - name: Enable auto-merge
+        if: >-
+          ${{
+            (
+              steps.pr.outputs.pull-request-operation == 'created' ||
+              steps.pr.outputs.pull-request-operation == 'updated'
+            ) &&
+            steps.pr.outputs.pull-request-commits-verified == 'true'
+          }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.pull-request-number }}
+          PR_HEAD_SHA: ${{ steps.pr.outputs.pull-request-head-sha }}
+        run: |
+          gh pr merge "$PR_NUMBER" \
+            --auto \
+            --squash \
+            --match-head-commit "$PR_HEAD_SHA"
