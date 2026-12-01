@@ -50,6 +50,9 @@ type instance struct {
 	logDrainOnce sync.Once
 	logDrainErr  error
 
+	stopGateOnce sync.Once
+	stopGate     chan struct{}
+
 	done chan struct{}
 }
 
@@ -105,6 +108,28 @@ func (i *instance) waitForLogs() error {
 	}
 }
 
+func (i *instance) acquireStop(ctx context.Context) error {
+	i.stopGateOnce.Do(func() {
+		i.stopGate = make(chan struct{}, 1)
+	})
+
+	select {
+	case i.stopGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-i.stopGate
+			return err
+		}
+		return nil
+
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (i *instance) releaseStop() {
+	<-i.stopGate
+}
+
 // Stop is idempotent and safe to call concurrently with the reaper
 // goroutine and with itself. ctx is expected to be the daemon's own
 // lifetime context: if the daemon is force-shutting-down, ctx cancellation
@@ -118,6 +143,20 @@ func (i *instance) Stop(
 ) error {
 	if exited, _ := i.snapshot(); exited {
 		return i.DrainLogs()
+	}
+
+	if err := i.acquireStop(ctx); err != nil {
+		return err
+	}
+	defer i.releaseStop()
+
+	// Another Stop may have completed while we were waiting.
+	if exited, _ := i.snapshot(); exited {
+		return i.DrainLogs()
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	if grace > 0 {
@@ -274,8 +313,10 @@ func (r *Runtime) Start(ctx context.Context, service domain.ServiceSpec, std *lo
 
 	go func() {
 		err := cmd.Wait()
-		releaseContainer(inst.container)
+		// Publish the exited state immediately after Wait returns.
+		// Stop must not attempt further process termination.
 		inst.markExited(err)
+		releaseContainer(inst.container)
 	}()
 
 	return inst, nil
