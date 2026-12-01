@@ -52,7 +52,7 @@ func Acquire(path string) (*FileLock, error) {
 // The new content is written before truncation so a concurrent reader never
 // observes an empty file.
 func (l *FileLock) Write(data []byte) error {
-	if l == nil {
+	if l == nil || l.file == nil {
 		return ErrClosed
 	}
 
