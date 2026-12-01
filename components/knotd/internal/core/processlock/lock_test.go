@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -333,4 +334,61 @@ func waitForFile(path string, timeout time.Duration) error {
 	}
 
 	return errors.New("timed out waiting for file: " + path)
+}
+
+func TestFileLock_NilReceiver(t *testing.T) {
+	var lock *FileLock
+
+	t.Run("Write", func(t *testing.T) {
+		err := lock.Write([]byte("123\n"))
+
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("expected ErrClosed, got %v", err)
+		}
+	})
+
+	t.Run("WritePID", func(t *testing.T) {
+		err := lock.WritePID()
+
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("expected ErrClosed, got %v", err)
+		}
+	})
+
+	t.Run("Close", func(t *testing.T) {
+		err := lock.Close()
+
+		if err != nil {
+			t.Fatalf("expected nil, got %v", err)
+		}
+	})
+}
+
+func TestFileLock_WriteError(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "lock-*")
+	if err != nil {
+		t.Fatalf("CreateTemp() error = %v", err)
+	}
+
+	if err := file.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	lock := &FileLock{
+		file: file,
+	}
+
+	err = lock.Write([]byte("123\n"))
+
+	if err == nil {
+		t.Fatal("expected write error, got nil")
+	}
+
+	if !errors.Is(err, os.ErrClosed) {
+		t.Errorf("expected os.ErrClosed, got %v", err)
+	}
+
+	if !strings.Contains(err.Error(), "write lock file") {
+		t.Errorf("expected contextual error message, got %v", err)
+	}
 }
