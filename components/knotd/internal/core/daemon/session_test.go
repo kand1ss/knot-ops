@@ -17,125 +17,11 @@ import (
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/phase"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry/workspace"
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core/supervisor/runtime"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/values"
 )
 
 // failsafe turns a hang into a failure. Never used for synchronization.
 const failsafe = 10 * time.Second
-
-// ---------- fakes ----------
-
-type journal struct {
-	mu sync.Mutex
-	e  []string
-}
-
-func (j *journal) add(s string) { j.mu.Lock(); j.e = append(j.e, s); j.mu.Unlock() }
-func (j *journal) all() []string {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return append([]string(nil), j.e...)
-}
-func (j *journal) index(s string) int {
-	for i, v := range j.all() {
-		if v == s {
-			return i
-		}
-	}
-	return -1
-}
-func (j *journal) count(prefix string) int {
-	n := 0
-	for _, v := range j.all() {
-		if len(v) >= len(prefix) && v[:len(prefix)] == prefix {
-			n++
-		}
-	}
-	return n
-}
-
-type fakeHandle struct {
-	runtime.RunHandle
-	name values.ServiceName
-	j    *journal
-}
-
-func (h *fakeHandle) ID() string { return "pid-" + string(h.name) }
-func (h *fakeHandle) Stop(context.Context, time.Duration) error {
-	h.j.add("stop:" + string(h.name))
-	return nil
-}
-
-type fakeWsRegistry struct {
-	registry.WorkspaceRegistry
-	mu   sync.Mutex
-	recs map[values.WorkspaceID]workspace.Record
-}
-
-func (r *fakeWsRegistry) Get(id values.WorkspaceID) (workspace.Record, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	rec, ok := r.recs[id]
-	return rec, ok
-}
-
-type fakeRtRegistry struct {
-	registry.RuntimeRegistry
-	mu    sync.Mutex
-	items map[values.ServiceName]registry.ServiceHandle
-}
-
-func (r *fakeRtRegistry) Get(_ values.WorkspaceID, n values.ServiceName) (registry.ServiceHandle, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	h, ok := r.items[n]
-	return h, ok
-}
-func (r *fakeRtRegistry) Register(h registry.ServiceHandle) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, dup := r.items[h.Service]; dup {
-		return errors.New("already registered")
-	}
-	r.items[h.Service] = h
-	return nil
-}
-func (r *fakeRtRegistry) Remove(sh registry.ServiceHandle) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.items, sh.Service)
-	return nil
-}
-func (r *fakeRtRegistry) ListHashes(values.WorkspaceID) map[values.ServiceName]hashing.Hash {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make(map[values.ServiceName]hashing.Hash, len(r.items))
-	for n, h := range r.items {
-		out[n] = h.Hash
-	}
-	return out
-}
-func (r *fakeRtRegistry) has(n values.ServiceName) bool {
-	_, ok := r.Get(values.NewWorkspaceId(), n)
-	return ok
-}
-
-type fakeRuntime struct {
-	runtime.Runtime
-	j       *journal
-	onStart func(ctx context.Context, name values.ServiceName) error // set before Up
-}
-
-func (r *fakeRuntime) Start(ctx context.Context, s domain.ServiceSpec, log *logs.Session) (runtime.RunHandle, error) {
-	r.j.add("start:" + string(s.Name))
-	if r.onStart != nil {
-		if err := r.onStart(ctx, s.Name); err != nil {
-			return nil, err
-		}
-	}
-	return &fakeHandle{name: s.Name, j: r.j}, nil
-}
 
 // ---------- harness ----------
 
@@ -155,7 +41,7 @@ func spec(name string, deps ...values.ServiceName) domain.ServiceSpec {
 	return domain.ServiceSpec{Name: values.ServiceName(name), Command: "run-" + name, Depends: deps}
 }
 
-func newEnv(t *testing.T) *env {
+func newSessEnv(t *testing.T) *env {
 	t.Helper()
 
 	s, err := logs.NewMemorySink(100)
@@ -287,7 +173,7 @@ func terminal(evs []task.TaskEvent, name string) task.Event {
 // ---------- happy paths ----------
 
 func TestSession_Up_StartsAllInDependencyOrder(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("db"), spec("api", "db"), spec("web", "api"))
 
 	ch, err := e.up(context.Background(), id, rev, false)
@@ -310,7 +196,7 @@ func TestSession_Up_StartsAllInDependencyOrder(t *testing.T) {
 }
 
 func TestSession_Up_ServiceSubsetStartsOnlyTargetAndItsDependencies(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("db"), spec("api", "db"), spec("metrics"))
 
 	ch, err := e.up(context.Background(), id, rev, false, "api")
@@ -325,7 +211,7 @@ func TestSession_Up_ServiceSubsetStartsOnlyTargetAndItsDependencies(t *testing.T
 }
 
 func TestSession_Up_PruneStopsOrphansBeforeStart(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("api"))
 	e.seed("orphan-a", "orphan-b")
 
@@ -349,7 +235,7 @@ func TestSession_Up_PruneStopsOrphansBeforeStart(t *testing.T) {
 }
 
 func TestSession_Down_StopsDependentsFirst(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, _ := e.commit(spec("db"), spec("api", "db"))
 	e.seed("db", "api")
 
@@ -369,7 +255,7 @@ func TestSession_Down_StopsDependentsFirst(t *testing.T) {
 }
 
 func TestSession_Down_ServiceStopsItsDependentsButNotItsDependencies(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, _ := e.commit(spec("db"), spec("api", "db"), spec("web", "api"))
 	e.seed("db", "api", "web")
 
@@ -388,7 +274,7 @@ func TestSession_Down_ServiceStopsItsDependentsButNotItsDependencies(t *testing.
 
 func TestSession_Up_ErrorPaths(t *testing.T) {
 	t.Run("workspace does not exist", func(t *testing.T) {
-		e := newEnv(t)
+		e := newSessEnv(t)
 		ghost := values.WorkspaceID(uuid.New())
 
 		ch, err := e.up(context.Background(), ghost, "rev", false)
@@ -404,7 +290,7 @@ func TestSession_Up_ErrorPaths(t *testing.T) {
 	})
 
 	t.Run("wrong revision", func(t *testing.T) {
-		e := newEnv(t)
+		e := newSessEnv(t)
 		id, _ := e.commit(spec("api"))
 
 		ch, err := e.up(context.Background(), id, "stale-revision", false)
@@ -420,7 +306,7 @@ func TestSession_Up_ErrorPaths(t *testing.T) {
 	})
 
 	t.Run("unknown requested service", func(t *testing.T) {
-		e := newEnv(t)
+		e := newSessEnv(t)
 		id, rev := e.commit(spec("api"))
 
 		ch, err := e.up(context.Background(), id, rev, true, "missing")
@@ -435,7 +321,7 @@ func TestSession_Up_ErrorPaths(t *testing.T) {
 	})
 
 	t.Run("dependency cycle in manifest", func(t *testing.T) {
-		e := newEnv(t)
+		e := newSessEnv(t)
 		id, rev := e.commit(spec("a", "b"), spec("b", "a"))
 
 		ch, err := e.up(context.Background(), id, rev, false)
@@ -448,7 +334,7 @@ func TestSession_Up_ErrorPaths(t *testing.T) {
 }
 
 func TestSession_Down_UnknownServiceFailsSynchronously(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, _ := e.commit(spec("api"))
 	e.seed("api")
 
@@ -464,7 +350,7 @@ func TestSession_Down_UnknownServiceFailsSynchronously(t *testing.T) {
 }
 
 func TestSession_Up_StartFailureSkipsDependentsAndStillCompletes(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("db"), spec("api", "db"), spec("metrics"))
 	e.rt.onStart = func(_ context.Context, n values.ServiceName) error {
 		if n == "db" {
@@ -497,7 +383,7 @@ func TestSession_Up_StartFailureSkipsDependentsAndStillCompletes(t *testing.T) {
 // ---------- edge cases ----------
 
 func TestSession_Up_PruneDisabledLeavesOrphansUntouched(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("api"))
 	e.seed("orphan")
 
@@ -513,7 +399,7 @@ func TestSession_Up_PruneDisabledLeavesOrphansUntouched(t *testing.T) {
 }
 
 func TestSession_Up_PruneWithoutOrphansIsNoOp(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("api"))
 
 	ch, err := e.up(context.Background(), id, rev, true)
@@ -526,7 +412,7 @@ func TestSession_Up_PruneWithoutOrphansIsNoOp(t *testing.T) {
 }
 
 func TestSession_Up_EmptyManifestCompletesImmediately(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit()
 
 	ch, err := e.up(context.Background(), id, rev, false)
@@ -556,7 +442,7 @@ func blockInStart(entered chan<- struct{}) func(context.Context, values.ServiceN
 }
 
 func TestSession_Cancel_StopsRunAndReleasesLock(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("slow"))
 	entered := make(chan struct{})
 	e.rt.onStart = blockInStart(entered)
@@ -576,7 +462,7 @@ func TestSession_Cancel_StopsRunAndReleasesLock(t *testing.T) {
 }
 
 func TestSession_CallerContextCancel_StopsRunAndReleasesLock(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("slow"))
 	entered := make(chan struct{})
 	e.rt.onStart = blockInStart(entered)
@@ -596,7 +482,7 @@ func TestSession_CallerContextCancel_StopsRunAndReleasesLock(t *testing.T) {
 }
 
 func TestSession_ConsumerNeverReads_DoesNotLeakLock(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("a"), spec("b", "a"), spec("c", "b"))
 	callerCtx, cancelCaller := context.WithCancel(context.Background())
 	t.Cleanup(cancelCaller)
@@ -616,7 +502,7 @@ func TestSession_ConsumerNeverReads_DoesNotLeakLock(t *testing.T) {
 // Different workspaces must not block each other. Rendezvous: each Start waits
 // until BOTH have entered; a global lock would make this time out and fail.
 func TestSession_UpOnDifferentWorkspaces_RunInParallel(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id1, rev1 := e.commit(spec("one"))
 	id2, rev2 := e.commit(spec("two"))
 
@@ -653,7 +539,7 @@ func TestSession_UpOnDifferentWorkspaces_RunInParallel(t *testing.T) {
 func TestSession_Up_DoesNotReturnBeforePlanIsBuilt_NoPartialEventsOnError(t *testing.T) {
 	// A validation error must never be preceded by a TaskAccepted event:
 	// the plan is built synchronously under the lock, before the goroutine exists.
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("api"))
 
 	ch, err := e.up(context.Background(), id, rev, false, "nope")
@@ -667,7 +553,7 @@ func TestSession_Up_DoesNotReturnBeforePlanIsBuilt_NoPartialEventsOnError(t *tes
 }
 
 func TestSession_IsOneShot_SecondRunOnSameSessionFails(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("api"))
 	ch, err := e.up(context.Background(), id, rev, false)
 	if err != nil {
@@ -681,7 +567,7 @@ func TestSession_IsOneShot_SecondRunOnSameSessionFails(t *testing.T) {
 }
 
 func TestSession_Up_EmitsTaskBlockedWhenWorkspaceBusy(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("slow"))
 
 	// The first Start parks until released; later Starts (session B) pass through.
@@ -771,7 +657,7 @@ func TestSession_Up_EmitsTaskBlockedWhenWorkspaceBusy(t *testing.T) {
 }
 
 func TestSession_Up_NoTaskBlockedWhenWorkspaceFree(t *testing.T) {
-	e := newEnv(t)
+	e := newSessEnv(t)
 	id, rev := e.commit(spec("api"))
 
 	ch, err := e.up(context.Background(), id, rev, false)
