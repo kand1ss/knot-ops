@@ -6,6 +6,8 @@
 
 ![CI](https://github.com/kand1ss/knot-ops/actions/workflows/checks.yml/badge.svg)
 ![CD](https://github.com/kand1ss/knot-ops/actions/workflows/publish.yml/badge.svg)
+![Rust Tests](badges/rust-tests.svg)
+![Go Tests](badges/go-tests.svg)
 [![codecov](https://codecov.io/github/kand1ss/knot-ops/graph/badge.svg?token=KHVGOUH2O4)](https://codecov.io/github/kand1ss/knot-ops)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)]()
