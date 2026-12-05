@@ -12,7 +12,7 @@ const stopGrace = 300 * time.Millisecond
 type phaseKind uint8
 
 const (
-	phaseKindStop = iota
+	phaseKindStop phaseKind = iota
 	phaseKindStart
 )
 

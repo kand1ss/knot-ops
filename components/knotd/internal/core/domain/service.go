@@ -5,7 +5,7 @@ import "github.com/kand1ss/knot-ops/components/knotd/internal/core/values"
 type ServiceStatus int
 
 const (
-	ServiceStatusRunning = iota
+	ServiceStatusRunning ServiceStatus = iota
 	ServiceStatusStopped
 	ServiceStatusFailed
 	ServiceStatusStarting

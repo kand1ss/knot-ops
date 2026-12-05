@@ -8,7 +8,7 @@ import (
 type ManifestSyncState int
 
 const (
-	ManifestSyncStateInSync = iota
+	ManifestSyncStateInSync ManifestSyncState = iota
 	ManifestSyncStateOutOfSync
 	ManifestSyncStateUnregistered
 )

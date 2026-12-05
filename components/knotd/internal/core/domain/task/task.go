@@ -16,7 +16,7 @@ func (c TaskAccepted) IsTaskEvent() {}
 type TaskBlockedReason uint8
 
 const (
-	TaskBlockedReasonWorkspaceBusy = iota
+	TaskBlockedReasonWorkspaceBusy TaskBlockedReason = iota
 )
 
 type TaskBlocked struct {
@@ -46,7 +46,7 @@ func (t TaskDone) IsTaskEvent() {}
 type CancelTaskCode int
 
 const (
-	CancelTaskCodeSuccess = iota
+	CancelTaskCodeSuccess CancelTaskCode = iota
 	CancelTaskCodeNotFound
 	CancelTaskCodeAlreadyCompleted
 	CancelTaskCodeAlreadyCancelling
