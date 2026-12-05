@@ -10,9 +10,30 @@ import (
 	"testing"
 )
 
+func shortTestDir(t *testing.T) string {
+	t.Helper()
+
+	if runtime.GOOS == "windows" {
+		return t.TempDir()
+	}
+
+	dir, err := os.MkdirTemp("/tmp", "knot-")
+	if err != nil {
+		t.Fatalf("failed to create test directory: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("failed to remove test directory: %v", err)
+		}
+	})
+
+	return dir
+}
+
 func TestRuntimeDir_EnvOverride(t *testing.T) {
 	t.Run("uses absolute environment path", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "custom", "..", "runtime")
+		dir := filepath.Join(shortTestDir(t), "custom", "..", "runtime")
 		t.Setenv(envRuntimeDir, dir)
 
 		got, err := RuntimeDir()
@@ -43,7 +64,7 @@ func TestRuntimeDir_EnvOverride(t *testing.T) {
 	})
 
 	t.Run("does not create runtime directory", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "nonexistent")
+		dir := filepath.Join(shortTestDir(t), "nonexistent")
 		t.Setenv(envRuntimeDir, dir)
 
 		got, err := RuntimeDir()
