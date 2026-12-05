@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
@@ -21,18 +21,19 @@ var ErrNegativeValue = fmt.Errorf("negative value is provided but not supported"
 // which is the only place that knows how to route a ServiceSpec to the
 // correct Runtime implementation).
 type Supervisor struct {
-	runtimes        registry.RuntimeRegistry
-	inspectInterval time.Duration
-	events          chan Event
+	runtimes registry.RuntimeRegistry
 
-	reported map[runtime.RunHandle]struct{}
-	dropped  atomic.Uint32
+	reconcileInterval time.Duration
+	events            chan Event
 
 	logger *slog.Logger
 }
 
-func NewSupervisor(runtimes registry.RuntimeRegistry, inspectInterval time.Duration) (*Supervisor, error) {
-	if inspectInterval <= 0 {
+func NewSupervisor(
+	runtimes registry.RuntimeRegistry,
+	reconcileInterval time.Duration,
+) (*Supervisor, error) {
+	if reconcileInterval <= 0 {
 		return nil, ErrNegativeValue
 	}
 
@@ -41,11 +42,10 @@ func NewSupervisor(runtimes registry.RuntimeRegistry, inspectInterval time.Durat
 	}
 
 	return &Supervisor{
-		runtimes:        runtimes,
-		inspectInterval: inspectInterval,
-		events:          make(chan Event, 64),
-		reported:        make(map[runtime.RunHandle]struct{}),
-		logger:          slog.Default().With("component", "supervisor"),
+		runtimes:          runtimes,
+		reconcileInterval: reconcileInterval,
+		events:            make(chan Event, 64),
+		logger:            slog.Default().With("component", "supervisor"),
 	}, nil
 }
 
@@ -59,62 +59,143 @@ func (s *Supervisor) Events() <-chan Event {
 // the daemon's own lifetime context, not a per-request one, since
 // supervision must outlive any single RPC.
 func (s *Supervisor) Run(ctx context.Context) {
-	ticker := time.NewTicker(s.inspectInterval)
+	ticker := time.NewTicker(s.reconcileInterval)
 	defer ticker.Stop()
+
+	// Handle -> watcher cancellation function.
+	watchers := make(map[runtime.RunHandle]context.CancelFunc)
+
+	var wg sync.WaitGroup
+
+	// All watcher goroutines must finish before Events is closed.
+	defer func() {
+		for _, cancel := range watchers {
+			cancel()
+		}
+
+		wg.Wait()
+		close(s.events)
+	}()
+
+	reconcile := func() {
+		r := s.runtimes.ListAll()
+		s.logger.DebugContext(ctx, "reconcile requested", "handles_count", len(r))
+		current := make(map[runtime.RunHandle]struct{})
+
+		for _, sh := range r {
+			handle := sh.Handle
+			current[handle] = struct{}{}
+
+			// Already being watched.
+			if _, exists := watchers[handle]; exists {
+				continue
+			}
+
+			exited := handle.Exited()
+			if exited == nil {
+				s.logger.ErrorContext(
+					ctx,
+					"runtime handle returned nil Exited channel",
+					"service", sh.Service,
+					"workspace", sh.Workspace.String(),
+				)
+				continue
+			}
+
+			watchCtx, cancel := context.WithCancel(ctx)
+			watchers[handle] = cancel
+
+			wg.Add(1)
+
+			go func(sh registry.ServiceHandle, exited <-chan struct{}) {
+				defer wg.Done()
+				s.logger.DebugContext(ctx, "found new service; watching", "service", sh.Service, "workspace", sh.Workspace.String())
+				s.watchHandle(watchCtx, sh, exited)
+			}(sh, exited)
+		}
+
+		// Stop watching handles removed from RuntimeRegistry.
+		for handle, cancel := range watchers {
+			if _, exists := current[handle]; exists {
+				continue
+			}
+
+			cancel()
+			delete(watchers, handle)
+		}
+	}
+
+	// Initial reconciliation catches handles registered before Run started.
+	reconcile()
 
 	for {
 		select {
 		case <-ctx.Done():
-			close(s.events)
 			return
+
+		case <-s.runtimes.Changes():
+			// Immediate reaction to Register/Remove.
+			reconcile()
+
 		case <-ticker.C:
-			s.tick(ctx)
+			// Defensive reconciliation in case a notification was missed.
+			reconcile()
 		}
 	}
 }
 
-func (s *Supervisor) tick(ctx context.Context) {
-	live := make(map[runtime.RunHandle]struct{})
-	for _, sh := range s.runtimes.ListAll() {
-		live[sh.Handle] = struct{}{}
-		if _, done := s.reported[sh.Handle]; done {
-			continue
-		}
+func (s *Supervisor) watchHandle(
+	ctx context.Context,
+	sh registry.ServiceHandle,
+	exited <-chan struct{},
+) {
+	select {
+	case <-ctx.Done():
+		return
 
-		st, err := sh.Handle.Inspect(ctx)
-		if err != nil {
-			s.logger.ErrorContext(ctx, "inspect failed", "service", sh.Service, "workspace", sh.Workspace.String(), "error", err)
-			continue
-		}
-
-		if st.Alive {
-			continue
-		}
-
-		select {
-		case s.events <- Event{Handle: sh, Status: EventExited, ExitCode: st.ExitCode}:
-			s.reported[sh.Handle] = struct{}{} // only after delivery
-		case <-ctx.Done():
-			s.logger.ErrorContext(ctx,
-				"failed to deliver event: context was cancelled",
-				"service", sh.Service,
-				"workspace", sh.Workspace.String(),
-				"error", ctx.Err(),
-			)
-			return
-		default:
-			s.dropped.Add(1)
-			s.logger.WarnContext(ctx, "supervisor channel is full: failed to deliver event; retry next interval",
-				"service", sh.Service,
-				"workspace", sh.Workspace.String(),
-				"dropped_count", s.dropped.Load(),
-			)
-		}
+	case <-exited:
+		s.logger.WarnContext(ctx, "service exited", "service", sh.Service, "workspace", sh.Workspace.String())
+		// The process has terminated.
 	}
 
-	for k := range s.reported { // GC
-		if _, ok := live[k]; !ok {
-			delete(s.reported, k)
+	if ctx.Err() != nil {
+		return
+	}
+
+	// Exited is authoritative. Inspect is needed only to retrieve
+	// the final exit code, not to determine whether the process is alive.
+	status, err := sh.Handle.Inspect(ctx)
+
+	var exitCode *int32
+
+	if err != nil {
+		if ctx.Err() != nil {
+			return
 		}
+
+		s.logger.ErrorContext(
+			ctx,
+			"inspect failed after process exit",
+			"service", sh.Service,
+			"workspace", sh.Workspace.String(),
+			"error", err,
+		)
+		// Do not lose the exit event just because exit-code inspection failed.
+	} else {
+		exitCode = status.ExitCode
+	}
+
+	event := Event{
+		Handle:   sh,
+		Status:   EventExited,
+		ExitCode: exitCode,
+	}
+
+	select {
+	case s.events <- event:
+		// Event delivered.
+
+	case <-ctx.Done():
+		// Supervisor is shutting down or handle was removed.
 	}
 }

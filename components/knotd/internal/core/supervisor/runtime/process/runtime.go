@@ -235,6 +235,10 @@ func (h *instance) DrainLogs() error {
 	return h.logDrainErr
 }
 
+func (h *instance) Exited() <-chan struct{} {
+	return h.done
+}
+
 // Runtime is stateless: it holds no per-service state, it only
 // knows how to construct instances. All lifecycle state lives in instance.
 type Runtime struct{}

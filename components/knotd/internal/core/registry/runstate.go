@@ -49,4 +49,9 @@ type RuntimeRegistry interface {
 	// exactly one side of this registry.
 	WorkspaceHash(ws values.WorkspaceID) (hashing.Hash, bool)
 	Snapshot(ws values.WorkspaceID) (RuntimeSnapshot, bool)
+
+	// Changes returns a coalesced notification channel.
+	// A notification means that the registry may have changed.
+	// Callers must reconcile using ListAll().
+	Changes() <-chan struct{}
 }

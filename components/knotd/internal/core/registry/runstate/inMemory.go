@@ -13,11 +13,21 @@ type InMemoryRuntimeRegistry struct {
 	mu sync.RWMutex
 	// workspace -> service name -> handle
 	byWorkspace map[values.WorkspaceID]map[values.ServiceName]registry.ServiceHandle
+	changed     chan struct{}
 }
 
 func NewInMemoryRuntimeRegistry() *InMemoryRuntimeRegistry {
 	return &InMemoryRuntimeRegistry{
 		byWorkspace: make(map[values.WorkspaceID]map[values.ServiceName]registry.ServiceHandle),
+		changed:     make(chan struct{}, 1),
+	}
+}
+
+func (r *InMemoryRuntimeRegistry) notifyChanged() {
+	select {
+	case r.changed <- struct{}{}:
+	default:
+		// A notification is already pending.
 	}
 }
 
@@ -36,6 +46,7 @@ func (r *InMemoryRuntimeRegistry) Register(handle registry.ServiceHandle) error 
 	}
 
 	services[handle.Service] = handle
+	r.notifyChanged()
 	return nil
 }
 
@@ -133,6 +144,7 @@ func (r *InMemoryRuntimeRegistry) Remove(sh registry.ServiceHandle) error {
 	if len(services) == 0 {
 		delete(r.byWorkspace, sh.Workspace)
 	}
+	r.notifyChanged()
 	return nil
 }
 
@@ -186,4 +198,8 @@ func (r *InMemoryRuntimeRegistry) ListHashes(ws values.WorkspaceID) map[values.S
 	}
 
 	return hashesByServices
+}
+
+func (r *InMemoryRuntimeRegistry) Changes() <-chan struct{} {
+	return r.changed
 }

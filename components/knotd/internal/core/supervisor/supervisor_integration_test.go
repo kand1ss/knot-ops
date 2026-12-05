@@ -186,6 +186,10 @@ func (h *realOSProcessHandle) DrainLogs() error {
 	}
 }
 
+func (h *realOSProcessHandle) Exited() <-chan struct{} {
+	return h.done
+}
+
 type testStdio struct {
 	stdio   *logs.Stdio
 	session *logs.Session

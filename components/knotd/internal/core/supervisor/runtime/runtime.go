@@ -16,6 +16,8 @@ type Status struct {
 
 type RunHandle interface {
 	ID() string
+	Exited() <-chan struct{}
+
 	Stop(ctx context.Context, grace time.Duration) error
 	Inspect(ctx context.Context) (Status, error)
 	DrainLogs() error

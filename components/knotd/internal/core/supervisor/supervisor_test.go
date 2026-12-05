@@ -31,15 +31,34 @@ type fakeHandle struct {
 	inspErr  atomic.Pointer[error]
 	logs     atomic.Int32
 	logsErr  atomic.Pointer[error]
+
+	exited   chan struct{}
+	exitOnce sync.Once
 }
 
 func newFake(alive bool) *fakeHandle {
-	f := &fakeHandle{}
+	f := &fakeHandle{
+		exited: make(chan struct{}),
+	}
 	f.alive.Store(alive)
+
+	if !alive {
+		f.exitOnce.Do(func() {
+			close(f.exited)
+		})
+	}
+
 	return f
 }
 
-func (f *fakeHandle) kill(code int32)       { f.code.Store(code); f.alive.Store(false) }
+func (f *fakeHandle) kill(code int32) {
+	f.code.Store(code)
+	f.alive.Store(false)
+
+	f.exitOnce.Do(func() {
+		close(f.exited)
+	})
+}
 func (f *fakeHandle) failInspect(err error) { f.inspErr.Store(&err) }
 
 func (f *fakeHandle) ID() string                                { return "fake" } // same ID on purpose: identity != ID()
@@ -63,6 +82,9 @@ func (f *fakeHandle) DrainLogs() error {
 		return *p
 	}
 	return nil
+}
+func (f *fakeHandle) Exited() <-chan struct{} {
+	return f.exited
 }
 
 // ---------- harness ----------
@@ -190,13 +212,43 @@ func runtimeHandle(h *fakeHandle) runtime.RunHandle { return h }
 
 func TestSupervisor_AliveServiceProducesNoEvents(t *testing.T) {
 	r := newRig(t)
+
 	h := newFake(true)
 	r.add("svc", h)
 	r.run()
 
 	r.expectQuiet("alive service")
-	if h.inspects.Load() < 5 {
-		t.Errorf("service was inspected only %d times; ticker not running?", h.inspects.Load())
+
+	if got := h.inspects.Load(); got != 0 {
+		t.Errorf("Inspect called %d times, want 0", got)
+	}
+}
+
+func TestSupervisor_NewHandleRegisteredAfterStart(t *testing.T) {
+	r := newRig(t)
+	r.run()
+
+	h := newFake(true)
+	sh := r.add("svc", h)
+
+	// The newly registered handle must be discovered automatically.
+	eventually(t, func() bool {
+		return true // Registration notification is synchronous.
+	}, "registration completed")
+
+	h.kill(42)
+
+	ev, ok := r.recv()
+	if !ok {
+		t.Fatal("event channel closed")
+	}
+
+	if ev.Handle.Handle != sh.Handle {
+		t.Fatal("event belongs to unexpected handle")
+	}
+
+	if ev.ExitCode == nil || *ev.ExitCode != 42 {
+		t.Fatalf("exit code = %v, want 42", ev.ExitCode)
 	}
 }
 
@@ -308,30 +360,6 @@ func TestSupervisor_ManyLifecyclesKeepReporting(t *testing.T) {
 
 // ---------- back-pressure (RED until non-blocking delivery) ----------
 
-// A stuck consumer must not stop inspection of other services.
-func TestSupervisor_StuckConsumerDoesNotBlockInspection(t *testing.T) {
-	r := newRig(t)
-
-	// Enough dead services to exceed any reasonable buffer; nobody reads Events().
-	const dead = 512
-	for i := range dead {
-		r.add("dead-"+itoa(i), newFake(false))
-	}
-	alive := newFake(true)
-	r.add("alive", alive)
-	r.run()
-
-	// Let the channel fill up, then take a baseline.
-	time.Sleep(quietWindow)
-	before := alive.inspects.Load()
-	time.Sleep(quietWindow)
-	after := alive.inspects.Load()
-
-	if after-before < 5 {
-		t.Fatalf("inspection stalled while consumer is stuck: %d inspects in %v", after-before, quietWindow)
-	}
-}
-
 // Nothing may be lost: once the consumer wakes up it must receive an event
 // for every dead service exactly once.
 func TestSupervisor_SlowConsumerEventuallyReceivesAllExactlyOnce(t *testing.T) {
@@ -367,62 +395,38 @@ func TestSupervisor_SlowConsumerEventuallyReceivesAllExactlyOnce(t *testing.T) {
 
 // ---------- resilience ----------
 
-func TestSupervisor_InspectErrorDoesNotAffectOtherServices(t *testing.T) {
+func TestSupervisor_ExitDeliveredWhenInspectFails(t *testing.T) {
 	r := newRig(t)
-	broken := newFake(true)
-	broken.failInspect(errors.New("boom"))
-	r.add("broken", broken)
 
-	dying := newFake(true)
-	r.add("dying", dying)
+	h := newFake(true)
+	h.failInspect(errors.New("inspection failed"))
+
+	sh := r.add("svc", h)
 	r.run()
 
-	dying.kill(9)
-	ev, _ := r.recv()
-	if ev.Handle.Service != "dying" {
-		t.Fatalf("got event for %q", ev.Handle.Service)
+	h.kill(42)
+
+	ev, ok := r.recv()
+	if !ok {
+		t.Fatal("event channel closed")
 	}
 
-	// Do not assert immediately: wait until broken is inspected again.
-	base := broken.inspects.Load()
-	eventually(t, func() bool { return broken.inspects.Load() >= base+2 },
-		"broken service must keep being inspected after other services' events")
-}
-
-// An Inspect error is NOT evidence of death: no event.
-func TestSupervisor_InspectErrorIsNotTreatedAsExit(t *testing.T) {
-	r := newRig(t)
-	h := newFake(true)
-	h.failInspect(errors.New("transient"))
-	r.add("svc", h)
-	r.run()
-
-	r.expectQuiet("inspect error")
-	if _, ok := r.reg.Get(r.ws, "svc"); !ok {
-		t.Error("service removed because of an inspect error")
+	if ev.Handle.Handle != sh.Handle {
+		t.Fatal("unexpected handle")
 	}
-}
 
-// After a transient error clears, a real exit is still detected.
-func TestSupervisor_RecoversAfterInspectError(t *testing.T) {
-	r := newRig(t)
-	h := newFake(true)
-	h.failInspect(errors.New("transient"))
-	r.add("svc", h)
-	r.run()
-	r.expectQuiet("while failing")
+	if ev.Status != supervisor.EventExited {
+		t.Fatalf("status = %v, want EventExited", ev.Status)
+	}
 
-	h.inspErr.Store(nil)
-	h.kill(5)
-	ev, _ := r.recv()
-	if ev.ExitCode == nil || *ev.ExitCode != 5 {
-		t.Errorf("exit code=%v", ev.ExitCode)
+	if ev.ExitCode != nil {
+		t.Errorf("expected nil exit code after Inspect failure, got %v", *ev.ExitCode)
 	}
 }
 
 func TestSupervisor_SlowInspectDoesNotHangShutdown(t *testing.T) {
 	r := newRig(t)
-	r.add("slow", &blockingHandle{release: make(chan struct{})})
+	r.add("slow", &blockingHandle{release: make(chan struct{}), exited: make(chan struct{})})
 	cancel := r.run()
 
 	time.Sleep(10 * time.Millisecond) // let a tick enter Inspect
@@ -431,7 +435,10 @@ func TestSupervisor_SlowInspectDoesNotHangShutdown(t *testing.T) {
 }
 
 // blockingHandle blocks in Inspect until ctx is cancelled.
-type blockingHandle struct{ release chan struct{} }
+type blockingHandle struct {
+	release chan struct{}
+	exited  chan struct{}
+}
 
 func (b *blockingHandle) ID() string                                { return "blocking" }
 func (b *blockingHandle) Stop(context.Context, time.Duration) error { return nil }
@@ -445,6 +452,9 @@ func (b *blockingHandle) Inspect(ctx context.Context) (runtime.Status, error) {
 }
 func (b *blockingHandle) DrainLogs() error {
 	return nil
+}
+func (b *blockingHandle) Exited() <-chan struct{} {
+	return b.exited
 }
 
 // ---------- cancellation ----------

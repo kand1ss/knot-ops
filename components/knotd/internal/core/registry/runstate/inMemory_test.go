@@ -21,28 +21,46 @@ type mockRunHandle struct {
 	stopErr    error
 	inspectErr error
 	logsErr    error
+
+	exited   chan struct{}
+	exitOnce sync.Once
 }
 
-func (m mockRunHandle) ID() string {
+func newMockRunHandle(id string) *mockRunHandle {
+	h := mockRunHandle{
+		id:     id,
+		exited: make(chan struct{}),
+	}
+	h.exitOnce.Do(func() {
+		close(h.exited)
+	})
+	return &h
+}
+
+func (m *mockRunHandle) ID() string {
 	return m.id
 }
 
-func (m mockRunHandle) Stop(context.Context, time.Duration) error {
+func (m *mockRunHandle) Stop(context.Context, time.Duration) error {
 	return m.stopErr
 }
 
-func (m mockRunHandle) Inspect(context.Context) (runtime.Status, error) {
+func (m *mockRunHandle) Inspect(context.Context) (runtime.Status, error) {
 	if m.inspectErr != nil {
 		return runtime.Status{}, m.inspectErr
 	}
 	return m.status, nil
 }
 
-func (m mockRunHandle) DrainLogs() error {
+func (m *mockRunHandle) DrainLogs() error {
 	if m.logsErr != nil {
 		return m.logsErr
 	}
 	return nil
+}
+
+func (m *mockRunHandle) Exited() <-chan struct{} {
+	return m.exited
 }
 
 func makeHandle(id values.WorkspaceID, name string, h *mockRunHandle) registry.ServiceHandle {
@@ -60,7 +78,7 @@ func makeHashedHandle(
 	runID string,
 	hashByte byte,
 ) registry.ServiceHandle {
-	h := makeHandle(id, name, &mockRunHandle{id: runID})
+	h := makeHandle(id, name, newMockRunHandle(runID))
 	h.Hash[0] = hashByte
 	return h
 }
@@ -131,7 +149,7 @@ func TestInMemoryRuntimeRegistry_Register(t *testing.T) {
 	t.Run("successful registration", func(t *testing.T) {
 		r := NewInMemoryRuntimeRegistry()
 		id := values.NewWorkspaceId()
-		serviceHandle := makeHandle(id, "svc1", &mockRunHandle{id: "h1"})
+		serviceHandle := makeHandle(id, "svc1", newMockRunHandle("h1"))
 
 		err := r.Register(serviceHandle)
 		if err != nil {
@@ -148,8 +166,8 @@ func TestInMemoryRuntimeRegistry_Register(t *testing.T) {
 	t.Run("fail path: duplicate registration returns ErrAlreadyRegistered", func(t *testing.T) {
 		r := NewInMemoryRuntimeRegistry()
 		id := values.NewWorkspaceId()
-		serviceHandle1 := makeHandle(id, "svc1", &mockRunHandle{id: "h1"})
-		serviceHandle2 := makeHandle(id, "svc1", &mockRunHandle{id: "h2"})
+		serviceHandle1 := makeHandle(id, "svc1", newMockRunHandle("h1"))
+		serviceHandle2 := makeHandle(id, "svc1", newMockRunHandle("h2"))
 
 		err := r.Register(serviceHandle1)
 		if err != nil {
@@ -177,8 +195,8 @@ func TestInMemoryRuntimeRegistry_Register(t *testing.T) {
 		r := NewInMemoryRuntimeRegistry()
 		id1 := values.NewWorkspaceId()
 		id2 := values.NewWorkspaceId()
-		handle1 := makeHandle(id1, "svc1", &mockRunHandle{id: "h1"})
-		handle2 := makeHandle(id2, "svc1", &mockRunHandle{id: "h2"})
+		handle1 := makeHandle(id1, "svc1", newMockRunHandle("h1"))
+		handle2 := makeHandle(id2, "svc1", newMockRunHandle("h2"))
 
 		if err := r.Register(handle1); err != nil {
 			t.Fatalf("failed registering ws1/svc1: %v", err)
@@ -204,7 +222,7 @@ func TestInMemoryRuntimeRegistry_Register(t *testing.T) {
 func TestInMemoryRuntimeRegistry_Get(t *testing.T) {
 	r := NewInMemoryRuntimeRegistry()
 	id := values.NewWorkspaceId()
-	serviceHandle := makeHandle(id, "svc1", &mockRunHandle{id: "h1"})
+	serviceHandle := makeHandle(id, "svc1", newMockRunHandle("h1"))
 	_ = r.Register(serviceHandle)
 
 	t.Run("get existing service", func(t *testing.T) {
@@ -241,8 +259,8 @@ func TestInMemoryRuntimeRegistry_Remove(t *testing.T) {
 	t.Run("matching handle is removed, siblings untouched", func(t *testing.T) {
 		r := NewInMemoryRuntimeRegistry()
 		id := values.NewWorkspaceId()
-		h1 := makeHandle(id, "svc1", &mockRunHandle{id: "h1"})
-		h2 := makeHandle(id, "svc2", &mockRunHandle{id: "h2"})
+		h1 := makeHandle(id, "svc1", newMockRunHandle("h1"))
+		h2 := makeHandle(id, "svc2", newMockRunHandle("h2"))
 		_ = r.Register(h1)
 		_ = r.Register(h2)
 
@@ -260,7 +278,7 @@ func TestInMemoryRuntimeRegistry_Remove(t *testing.T) {
 	t.Run("workspace cleanup after last service removed", func(t *testing.T) {
 		r := NewInMemoryRuntimeRegistry()
 		id := values.NewWorkspaceId()
-		h := makeHandle(id, "svc1", &mockRunHandle{id: "h1"})
+		h := makeHandle(id, "svc1", newMockRunHandle("h1"))
 		_ = r.Register(h)
 
 		if err := r.Remove(h); err != nil {
@@ -277,11 +295,11 @@ func TestInMemoryRuntimeRegistry_Remove(t *testing.T) {
 	t.Run("different handle with same ID() is NOT removed (identity, not ID)", func(t *testing.T) {
 		r := NewInMemoryRuntimeRegistry()
 		id := values.NewWorkspaceId()
-		live := &mockRunHandle{id: "h1"}
+		live := newMockRunHandle("h1")
 		_ = r.Register(makeHandle(id, "svc1", live))
 
 		// same ID on purpose: models PID reuse
-		err := r.Remove(makeHandle(id, "svc1", &mockRunHandle{id: "h1"}))
+		err := r.Remove(makeHandle(id, "svc1", newMockRunHandle("h1")))
 		if !errors.Is(err, registry.ErrHandleNotMatch) {
 			t.Fatalf("want ErrHandleNotMatch, got %v", err)
 		}
@@ -297,8 +315,8 @@ func TestInMemoryRuntimeRegistry_Remove(t *testing.T) {
 	t.Run("replacement scenario: old handle cannot evict new instance", func(t *testing.T) {
 		r := NewInMemoryRuntimeRegistry()
 		id := values.NewWorkspaceId()
-		old := makeHandle(id, "svc1", &mockRunHandle{id: "h1"})
-		fresh := &mockRunHandle{id: "h1"}
+		old := makeHandle(id, "svc1", newMockRunHandle("h1"))
+		fresh := newMockRunHandle("h1")
 		_ = r.Register(old)
 
 		if err := r.Remove(old); err != nil { // regular Down
@@ -320,9 +338,9 @@ func TestInMemoryRuntimeRegistry_Remove(t *testing.T) {
 	t.Run("mismatch does not prune workspace", func(t *testing.T) {
 		r := NewInMemoryRuntimeRegistry()
 		id := values.NewWorkspaceId()
-		_ = r.Register(makeHandle(id, "svc1", &mockRunHandle{id: "h1"}))
+		_ = r.Register(makeHandle(id, "svc1", newMockRunHandle("h1")))
 
-		err := r.Remove(makeHandle(id, "svc1", &mockRunHandle{id: "h1"}))
+		err := r.Remove(makeHandle(id, "svc1", newMockRunHandle("h1")))
 		if !errors.Is(err, registry.ErrHandleNotMatch) {
 			t.Fatalf("want ErrHandleNotMatch, got %v", err)
 		}
@@ -334,13 +352,13 @@ func TestInMemoryRuntimeRegistry_Remove(t *testing.T) {
 	t.Run("no-op: missing service, missing workspace, repeated call", func(t *testing.T) {
 		r := NewInMemoryRuntimeRegistry()
 		id := values.NewWorkspaceId()
-		h := makeHandle(id, "svc1", &mockRunHandle{id: "h1"})
+		h := makeHandle(id, "svc1", newMockRunHandle("h1"))
 		_ = r.Register(h)
 
-		if err := r.Remove(makeHandle(id, "non-existent", &mockRunHandle{id: "h1"})); err != nil {
+		if err := r.Remove(makeHandle(id, "non-existent", newMockRunHandle("h1"))); err != nil {
 			t.Errorf("missing service: want nil, got %v", err)
 		}
-		if err := r.Remove(makeHandle(values.NewWorkspaceId(), "svc1", &mockRunHandle{id: "h1"})); err != nil {
+		if err := r.Remove(makeHandle(values.NewWorkspaceId(), "svc1", newMockRunHandle("h1"))); err != nil {
 			t.Errorf("missing workspace: want nil, got %v", err)
 		}
 		if _, ok := r.Get(id, "svc1"); !ok {
@@ -362,7 +380,7 @@ func TestInMemoryRuntimeRegistry_Remove(t *testing.T) {
 	t.Run("nil handle never matches", func(t *testing.T) {
 		r := NewInMemoryRuntimeRegistry()
 		id := values.NewWorkspaceId()
-		_ = r.Register(makeHandle(id, "svc1", &mockRunHandle{id: "h1"}))
+		_ = r.Register(makeHandle(id, "svc1", newMockRunHandle("h1")))
 
 		err := r.Remove(makeHandle(id, "svc1", nil))
 		if !errors.Is(err, registry.ErrHandleNotMatch) {
@@ -376,7 +394,7 @@ func TestInMemoryRuntimeRegistry_Remove(t *testing.T) {
 	t.Run("concurrent: all callers see nil, entry removed, no races", func(t *testing.T) {
 		r := NewInMemoryRuntimeRegistry()
 		id := values.NewWorkspaceId()
-		h := makeHandle(id, "svc1", &mockRunHandle{id: "h1"})
+		h := makeHandle(id, "svc1", newMockRunHandle("h1"))
 		_ = r.Register(h)
 
 		const n = 32
@@ -403,7 +421,7 @@ func TestInMemoryRuntimeRegistry_Remove(t *testing.T) {
 	t.Run("concurrent: stale handle never evicts live entry", func(t *testing.T) {
 		r := NewInMemoryRuntimeRegistry()
 		id := values.NewWorkspaceId()
-		live := &mockRunHandle{id: "h1"}
+		live := newMockRunHandle("h1")
 		_ = r.Register(makeHandle(id, "svc1", live))
 
 		const n = 32
@@ -414,7 +432,7 @@ func TestInMemoryRuntimeRegistry_Remove(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				err := r.Remove(makeHandle(id, "svc1", &mockRunHandle{id: "h1"}))
+				err := r.Remove(makeHandle(id, "svc1", newMockRunHandle("h1")))
 				if !errors.Is(err, registry.ErrHandleNotMatch) {
 					t.Errorf("want ErrHandleNotMatch, got %v", err)
 				}
@@ -443,9 +461,9 @@ func TestInMemoryRuntimeRegistry_ListAndListAll(t *testing.T) {
 		}
 	})
 
-	h1 := makeHandle(id1, "svc1", &mockRunHandle{id: "1"})
-	h2 := makeHandle(id1, "svc2", &mockRunHandle{id: "2"})
-	h3 := makeHandle(id2, "svc3", &mockRunHandle{id: "3"})
+	h1 := makeHandle(id1, "svc1", newMockRunHandle("1"))
+	h2 := makeHandle(id1, "svc2", newMockRunHandle("2"))
+	h3 := makeHandle(id2, "svc3", newMockRunHandle("3"))
 
 	_ = r.Register(h1)
 	_ = r.Register(h2)
@@ -705,7 +723,7 @@ func TestInMemoryRuntimeRegistry_Concurrency(t *testing.T) {
 				for i := range opsPerGoroutine {
 					ws := values.NewWorkspaceId()
 					svc := fmt.Sprintf("svc-%d-%d", gID, i)
-					_ = r.Register(makeHandle(ws, svc, &mockRunHandle{id: svc}))
+					_ = r.Register(makeHandle(ws, svc, newMockRunHandle(svc)))
 				}
 			}(g)
 		}
@@ -729,7 +747,7 @@ func TestInMemoryRuntimeRegistry_Concurrency(t *testing.T) {
 				for i := range opsPerGoroutine {
 					ws := values.NewWorkspaceId()
 					svc := fmt.Sprintf("svc-%d-%d", gID, i)
-					err := r.Remove(makeHandle(ws, svc, &mockRunHandle{id: svc}))
+					err := r.Remove(makeHandle(ws, svc, newMockRunHandle(svc)))
 					if err != nil {
 						t.Error(err)
 					}
@@ -757,7 +775,7 @@ func TestInMemoryRuntimeRegistry_Concurrency(t *testing.T) {
 				default:
 					ws := values.NewWorkspaceId()
 					svcName := fmt.Sprintf("svc-%d", i)
-					sh := makeHandle(ws, svcName, &mockRunHandle{id: "h"})
+					sh := makeHandle(ws, svcName, newMockRunHandle("h"))
 					_ = r.Register(sh)
 					err := r.Remove(sh)
 					if err != nil {
