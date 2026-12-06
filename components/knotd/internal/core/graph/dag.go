@@ -34,6 +34,54 @@ func NewDependencyGraphFromServices(services []domain.ServiceSpec) DependencyGra
 	return graph
 }
 
+func (g *DependencyGraph[T]) ValidateAcyclic() error {
+	inDegree := make(map[T]int, len(g.nodes))
+	dependents := make(map[T][]T, len(g.nodes))
+
+	for node := range g.nodes {
+		inDegree[node] = 0
+	}
+
+	for node, deps := range g.adj {
+		inDegree[node] = len(deps)
+
+		for _, dep := range deps {
+			dependents[dep] = append(dependents[dep], node)
+		}
+	}
+
+	queue := make([]T, 0, len(g.nodes))
+
+	for node := range g.nodes {
+		if inDegree[node] == 0 {
+			queue = append(queue, node)
+		}
+	}
+
+	processed := 0
+
+	for len(queue) > 0 {
+		node := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+
+		processed++
+
+		for _, dependent := range dependents[node] {
+			inDegree[dependent]--
+
+			if inDegree[dependent] == 0 {
+				queue = append(queue, dependent)
+			}
+		}
+	}
+
+	if processed != len(g.nodes) {
+		return ErrCycleDetected
+	}
+
+	return nil
+}
+
 func (g *DependencyGraph[T]) AddNode(node T, depends ...T) {
 	g.nodes[node] = struct{}{}
 	for _, dep := range depends {

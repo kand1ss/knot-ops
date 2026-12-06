@@ -9,6 +9,7 @@ import (
 
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/diff"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/requests"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/graph"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/hashing"
@@ -234,13 +235,41 @@ func (d *Daemon) Handshake(req requests.HandshakeRequest) (requests.HandshakeRes
 	}, nil
 }
 
+func (d *Daemon) validateManifest(m domain.WorkspaceManifest) error {
+	// Cyclic dependency check
+	g := graph.NewDependencyGraphFromServices(m.Services())
+	if err := g.ValidateAcyclic(); err != nil {
+		return fmt.Errorf("invalid service dependency graph: %w", err)
+	}
+
+	// Build a set of declared service names.
+	services := m.Services()
+	known := make(map[values.ServiceName]struct{}, len(services))
+
+	for _, service := range services {
+		known[service.Name] = struct{}{}
+	}
+
+	// Validate all dependency references.
+	for _, service := range services {
+		for _, dep := range service.Depends {
+			if _, exists := known[dep]; !exists {
+				return fmt.Errorf(
+					"service %q depends on non-existent service %q",
+					service.Name,
+					dep,
+				)
+			}
+		}
+	}
+
+	return nil
+}
+
 func (d *Daemon) Commit(req requests.CommitRequest) (requests.CommitResponse, error) {
 	d.logger.Info("handle commit request", "workspace", req.WorkspaceID.String())
-
-	// Cyclic dependency check
-	g := graph.NewDependencyGraphFromServices(req.Manifest.Services())
-	if _, err := g.BuildWaves(); err != nil {
-		return requests.CommitResponse{}, err
+	if err := d.validateManifest(req.Manifest); err != nil {
+		return requests.CommitResponse{}, fmt.Errorf("invalid manifest: %w", err)
 	}
 
 	incoming, err := workspace.BuildWorkspaceRecord(req.Manifest)

@@ -662,6 +662,43 @@ func TestCommit_DifferentWorkspacesDoNotInterfere(t *testing.T) {
 	wg.Wait()
 }
 
+func TestCommit_NonExistentDependencyRejectedBeforeAnyState(t *testing.T) {
+	e := newEnv(t)
+
+	_, err := e.d.Commit(requests.CommitRequest{
+		WorkspaceID: wsA,
+		Manifest:    newManifest(svc("api", "postgres")),
+	})
+
+	if err == nil {
+		t.Fatal("manifest with non-existent dependency must be rejected")
+	}
+
+	if _, ok := e.ws.Get(wsA); ok {
+		t.Error("rejected commit must not register the workspace")
+	}
+}
+
+func TestCommit_AllowsDependenciesDeclaredAfterDependent(t *testing.T) {
+	e := newEnv(t)
+
+	_, err := e.d.Commit(requests.CommitRequest{
+		WorkspaceID: wsA,
+		Manifest: newManifest(
+			svc("api", "postgres"),
+			svc("postgres"),
+		),
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if _, ok := e.ws.Get(wsA); !ok {
+		t.Fatal("workspace was not registered")
+	}
+}
+
 // ===========================================================================
 // Task sessions
 // ===========================================================================

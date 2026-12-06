@@ -818,3 +818,87 @@ func TestBuildRevertedWavesFor_FromServices(t *testing.T) {
 		}, waves)
 	})
 }
+
+func TestDependencyGraph_ValidateAcyclic(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(*DependencyGraph[string])
+		wantErr error
+	}{
+		{
+			name:  "empty graph",
+			setup: func(g *DependencyGraph[string]) {},
+		},
+		{
+			name: "single node",
+			setup: func(g *DependencyGraph[string]) {
+				g.AddNode("A")
+			},
+		},
+		{
+			name: "acyclic graph",
+			setup: func(g *DependencyGraph[string]) {
+				g.AddNode("A", "B")
+				g.AddNode("B", "C")
+				g.AddNode("C")
+			},
+		},
+		{
+			name: "disconnected acyclic components",
+			setup: func(g *DependencyGraph[string]) {
+				g.AddNode("A", "B")
+				g.AddNode("B")
+				g.AddNode("C", "D")
+				g.AddNode("D")
+			},
+		},
+		{
+			name: "self loop",
+			setup: func(g *DependencyGraph[string]) {
+				g.AddNode("A", "A")
+			},
+			wantErr: ErrCycleDetected,
+		},
+		{
+			name: "two node cycle",
+			setup: func(g *DependencyGraph[string]) {
+				g.AddNode("A", "B")
+				g.AddNode("B", "A")
+			},
+			wantErr: ErrCycleDetected,
+		},
+		{
+			name: "longer cycle",
+			setup: func(g *DependencyGraph[string]) {
+				g.AddNode("A", "B")
+				g.AddNode("B", "C")
+				g.AddNode("C", "D")
+				g.AddNode("D", "A")
+			},
+			wantErr: ErrCycleDetected,
+		},
+		{
+			name: "cycle in disconnected component",
+			setup: func(g *DependencyGraph[string]) {
+				g.AddNode("A", "B")
+				g.AddNode("B")
+				g.AddNode("C", "D")
+				g.AddNode("D", "C")
+			},
+			wantErr: ErrCycleDetected,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewDependencyGraph[string]()
+			tt.setup(&g)
+
+			err := g.ValidateAcyclic()
+
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("ValidateAcyclic() error = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
