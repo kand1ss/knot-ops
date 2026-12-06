@@ -80,21 +80,30 @@ func assertNames(t *testing.T, got, want []values.ServiceName) {
 	}
 }
 
-func TestResolveUpTargets(t *testing.T) {
-	ws := testRecord(testSpec("api"), testSpec("db"), testSpec("worker"))
+func runningSet(names ...values.ServiceName) map[values.ServiceName]struct{} {
+	running := make(map[values.ServiceName]struct{}, len(names))
+	for _, name := range names {
+		running[name] = struct{}{}
+	}
+	return running
+}
 
-	var runtimeAPI, runtimeDB, runtimeOrphan hashing.Hash
-	runtimeAPI[0] = 1
-	runtimeDB[0] = 2
-	runtimeOrphan[0] = 9
+func TestResolveUpTargets(t *testing.T) {
+	ws := testRecord(
+		testSpec("api"),
+		testSpec("db"),
+		testSpec("worker"),
+	)
 
 	tests := []struct {
 		name      string
-		runtime   map[values.ServiceName]hashing.Hash
+		orphans   []values.ServiceName
+		running   map[values.ServiceName]struct{}
 		request   requests.UpRequest
 		wantStart []values.ServiceName
 		wantStop  []values.ServiceName
 		wantErr   bool
+		emptyWS   bool
 	}{
 		{
 			name:      "empty service list starts all manifest services",
@@ -106,15 +115,17 @@ func TestResolveUpTargets(t *testing.T) {
 			wantStart: []values.ServiceName{"worker", "api"},
 		},
 		{
-			name:      "prune finds runtime-only services",
-			runtime:   map[values.ServiceName]hashing.Hash{"api": runtimeAPI, "orphan": runtimeOrphan},
+			name:      "prune stops orphan services",
+			orphans:   []values.ServiceName{"orphan"},
+			running:   runningSet("api", "orphan"),
 			request:   requests.UpRequest{Prune: true, Services: []values.ServiceName{"api"}},
 			wantStart: []values.ServiceName{"api"},
 			wantStop:  []values.ServiceName{"orphan"},
 		},
 		{
-			name:      "prune disabled does not stop runtime-only services",
-			runtime:   map[values.ServiceName]hashing.Hash{"orphan": runtimeOrphan},
+			name:      "prune disabled does not stop orphans",
+			orphans:   []values.ServiceName{"orphan"},
+			running:   runningSet("orphan"),
 			request:   requests.UpRequest{Services: []values.ServiceName{"api"}},
 			wantStart: []values.ServiceName{"api"},
 		},
@@ -125,7 +136,7 @@ func TestResolveUpTargets(t *testing.T) {
 		},
 		{
 			name:      "empty manifest and empty request produce empty targets",
-			request:   requests.UpRequest{},
+			emptyWS:   true,
 			wantStart: []values.ServiceName{},
 		},
 		{
@@ -135,38 +146,43 @@ func TestResolveUpTargets(t *testing.T) {
 		},
 		{
 			name:      "restart is scoped to requested services",
-			runtime:   map[values.ServiceName]hashing.Hash{"api": runtimeAPI, "db": runtimeDB},
+			running:   runningSet("api", "db"),
 			request:   requests.UpRequest{Restart: true, Services: []values.ServiceName{"api"}},
 			wantStart: []values.ServiceName{"api"},
-			wantStop:  []values.ServiceName{"api"}, // db is running but out of scope: untouched
+			wantStop:  []values.ServiceName{"api"},
 		},
 		{
 			name:      "restart without services restarts every running manifest service",
-			runtime:   map[values.ServiceName]hashing.Hash{"api": runtimeAPI, "db": runtimeDB},
+			running:   runningSet("api", "db"),
 			request:   requests.UpRequest{Restart: true},
-			wantStart: []values.ServiceName{"api", "db", "worker"}, // worker was not running: plain start
+			wantStart: []values.ServiceName{"api", "db", "worker"},
 			wantStop:  []values.ServiceName{"api", "db"},
 		},
 		{
-			name:      "restart never stops runtime-only services without prune",
-			runtime:   map[values.ServiceName]hashing.Hash{"api": runtimeAPI, "orphan": runtimeOrphan},
+			name:      "restart never stops orphans without prune",
+			orphans:   []values.ServiceName{"orphan"},
+			running:   runningSet("api", "orphan"),
 			request:   requests.UpRequest{Restart: true},
 			wantStart: []values.ServiceName{"api", "db", "worker"},
-			wantStop:  []values.ServiceName{"api"}, // orphan has no ServiceSpec: cannot be restarted
+			wantStop:  []values.ServiceName{"api"},
 		},
 		{
-			name:      "restart with prune stops restarted services and orphans once each",
-			runtime:   map[values.ServiceName]hashing.Hash{"api": runtimeAPI, "orphan": runtimeOrphan},
-			request:   requests.UpRequest{Restart: true, Prune: true, Services: []values.ServiceName{"api"}},
+			name:    "restart with prune stops restarted services and orphans",
+			orphans: []values.ServiceName{"orphan"},
+			running: runningSet("api", "orphan"),
+			request: requests.UpRequest{
+				Restart:  true,
+				Prune:    true,
+				Services: []values.ServiceName{"api"},
+			},
 			wantStart: []values.ServiceName{"api"},
-			wantStop:  []values.ServiceName{"api", "orphan"}, // sorted
+			wantStop:  []values.ServiceName{"api", "orphan"},
 		},
 		{
 			name:      "restart of a service that is not running is a plain start",
-			runtime:   map[values.ServiceName]hashing.Hash{"db": runtimeDB},
+			running:   runningSet("db"),
 			request:   requests.UpRequest{Restart: true, Services: []values.ServiceName{"api"}},
 			wantStart: []values.ServiceName{"api"},
-			// wantStop intentionally nil: nothing to stop
 		},
 		{
 			name:      "restart with empty runtime state starts everything and stops nothing",
@@ -175,75 +191,107 @@ func TestResolveUpTargets(t *testing.T) {
 		},
 		{
 			name:      "restart deduplicates repeated service names",
-			runtime:   map[values.ServiceName]hashing.Hash{"api": runtimeAPI},
+			running:   runningSet("api"),
 			request:   requests.UpRequest{Restart: true, Services: []values.ServiceName{"api", "api"}},
 			wantStart: []values.ServiceName{"api"},
 			wantStop:  []values.ServiceName{"api"},
 		},
 		{
 			name:      "restart keeps start in request order and sorts stop",
-			runtime:   map[values.ServiceName]hashing.Hash{"api": runtimeAPI, "worker": runtimeDB},
+			running:   runningSet("api", "worker"),
 			request:   requests.UpRequest{Restart: true, Services: []values.ServiceName{"worker", "api"}},
 			wantStart: []values.ServiceName{"worker", "api"},
 			wantStop:  []values.ServiceName{"api", "worker"},
 		},
 		{
 			name:      "running services are not stopped when restart is not requested",
-			runtime:   map[values.ServiceName]hashing.Hash{"api": runtimeAPI},
+			running:   runningSet("api"),
 			request:   requests.UpRequest{Services: []values.ServiceName{"api"}},
 			wantStart: []values.ServiceName{"api"},
-			// wantStop nil: skipping an already-running service is the executor's job
 		},
 		{
 			name:    "restart cannot target a runtime-only service by name",
-			runtime: map[values.ServiceName]hashing.Hash{"missing": runtimeOrphan},
-			request: requests.UpRequest{Restart: true, Services: []values.ServiceName{"missing"}},
-			wantErr: true, // must be ErrServiceNotInManifest, not a stop of the orphan
+			orphans: []values.ServiceName{"missing"},
+			running: runningSet("missing"),
+			request: requests.UpRequest{
+				Restart:  true,
+				Services: []values.ServiceName{"missing"},
+			},
+			wantErr: true,
 		},
 		{
 			name:    "restart with unknown service fails regardless of prune",
-			runtime: map[values.ServiceName]hashing.Hash{"api": runtimeAPI, "orphan": runtimeOrphan},
-			request: requests.UpRequest{Restart: true, Prune: true, Services: []values.ServiceName{"api", "missing"}},
-			wantErr: true, // validation precedes any stop computation: no partial targets
+			orphans: []values.ServiceName{"orphan"},
+			running: runningSet("api", "orphan"),
+			request: requests.UpRequest{
+				Restart:  true,
+				Prune:    true,
+				Services: []values.ServiceName{"api", "missing"},
+			},
+			wantErr: true,
+		},
+		{
+			name:      "prune uses orphan list independently of running set",
+			orphans:   []values.ServiceName{"orphan"},
+			running:   runningSet(),
+			request:   requests.UpRequest{Prune: true, Services: []values.ServiceName{"api"}},
+			wantStart: []values.ServiceName{"api"},
+			wantStop:  []values.ServiceName{"orphan"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			record := ws
-			if tt.name == "empty manifest and empty request produce empty targets" {
+			if tt.emptyWS {
 				record = testRecord()
 			}
-			got, err := ResolveUpTargets(record, tt.runtime, tt.request)
+
+			got, err := ResolveUpTargets(
+				record,
+				tt.orphans,
+				tt.running,
+				tt.request,
+			)
+
 			if tt.wantErr {
 				if err == nil {
 					t.Fatal("expected an error, got nil")
 				}
+
 				var missing domain.ErrServiceNotInManifest
 				if !errors.As(err, &missing) {
-					t.Fatalf("error type = %T, want ErrServiceNotExists", err)
+					t.Fatalf("error type = %T, want ErrServiceNotInManifest", err)
 				}
+
 				if missing.Service != "missing" {
-					t.Fatalf("error fields = %q, want %q",
-						missing.Service, "missing")
+					t.Fatalf(
+						"error service = %q, want %q",
+						missing.Service,
+						"missing",
+					)
 				}
+
 				if len(got.start) != 0 || len(got.stop) != 0 {
 					t.Fatalf("targets on error = %+v, want empty targets", got)
 				}
+
 				return
 			}
+
 			if err != nil {
 				t.Fatalf("ResolveUpTargets() error = %v", err)
 			}
 
 			gotStart := got.start
+			wantStart := tt.wantStart
+
+			// Implicit scope comes from the manifest and is sorted.
 			if len(tt.request.Services) == 0 {
 				gotStart = sortedNames(gotStart)
-			}
-			wantStart := tt.wantStart
-			if len(tt.request.Services) == 0 {
 				wantStart = sortedNames(wantStart)
 			}
+
 			assertNames(t, gotStart, wantStart)
 			assertNames(t, got.stop, tt.wantStop)
 		})
@@ -252,37 +300,69 @@ func TestResolveUpTargets(t *testing.T) {
 
 func TestResolveUpTargets_DoesNotAliasInput(t *testing.T) {
 	ws := testRecord(testSpec("api"), testSpec("db"))
-	req := requests.UpRequest{Restart: true, Services: []values.ServiceName{"api", "db"}}
-	rt := map[values.ServiceName]hashing.Hash{"api": {1}, "db": {2}}
 
-	got, err := ResolveUpTargets(ws, rt, req)
+	req := requests.UpRequest{
+		Restart:  true,
+		Services: []values.ServiceName{"api", "db"},
+	}
+
+	orphans := []values.ServiceName{"orphan"}
+	running := runningSet("api", "db")
+
+	got, err := ResolveUpTargets(ws, orphans, running, req)
 	if err != nil {
 		t.Fatalf("ResolveUpTargets() error = %v", err)
 	}
 
-	// Mutating results must not corrupt the caller's request or the manifest.
+	// Mutating results must not corrupt caller-owned input.
 	got.start[0] = "mutated"
 	got.stop[0] = "mutated"
 
 	if req.Services[0] != "api" {
 		t.Fatalf("request mutated through targets: %v", req.Services)
 	}
-	again, _ := ResolveUpTargets(ws, rt, req)
+
+	if orphans[0] != "orphan" {
+		t.Fatalf("orphans mutated through targets: %v", orphans)
+	}
+
+	again, err := ResolveUpTargets(ws, orphans, running, req)
+	if err != nil {
+		t.Fatalf("second ResolveUpTargets() error = %v", err)
+	}
+
 	assertNames(t, again.start, []values.ServiceName{"api", "db"})
+	assertNames(t, again.stop, []values.ServiceName{"api", "db"})
 }
 
 func TestResolveUpTargets_Deterministic(t *testing.T) {
-	ws := testRecord(testSpec("a"), testSpec("b"), testSpec("c"), testSpec("d"))
-	rt := map[values.ServiceName]hashing.Hash{"a": {1}, "b": {2}, "c": {3}, "d": {4}, "o1": {5}, "o2": {6}}
-	req := requests.UpRequest{Restart: true, Prune: true}
+	ws := testRecord(
+		testSpec("a"),
+		testSpec("b"),
+		testSpec("c"),
+		testSpec("d"),
+	)
 
-	first, err := ResolveUpTargets(ws, rt, req)
+	orphans := []values.ServiceName{"o2", "o1"}
+	running := runningSet("a", "b", "c", "d", "o1", "o2")
+
+	req := requests.UpRequest{
+		Restart: true,
+		Prune:   true,
+	}
+
+	first, err := ResolveUpTargets(ws, orphans, running, req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Map iteration order is randomized per range: repeat to catch leaks of it.
+
+	// Repeated calls must not leak map iteration order into the result.
 	for i := 0; i < 100; i++ {
-		got, _ := ResolveUpTargets(ws, rt, req)
+		got, err := ResolveUpTargets(ws, orphans, running, req)
+		if err != nil {
+			t.Fatalf("iteration %d: %v", i, err)
+		}
+
 		assertNames(t, got.stop, first.stop)
 		assertNames(t, got.start, first.start)
 	}

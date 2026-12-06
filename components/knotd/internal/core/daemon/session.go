@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync"
 
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/diff"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/requests"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/task"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/lock"
@@ -268,7 +269,16 @@ func (s *TaskSession) Up(ctx context.Context, req requests.UpRequest) (<-chan ta
 			if req.ExpectedRevision != ws.Hash.String() {
 				return nil, ErrWrongRevision{expected: ws.Hash.String(), provided: req.ExpectedRevision}
 			}
-			tg, err := phase.ResolveUpTargets(ws, s.rtRegistry.ListHashes(req.WorkspaceId), req)
+
+			runtimeHashes := s.rtRegistry.ListHashes(req.WorkspaceId)
+			orphans := diff.ComputeDiff(runtimeHashes, ws.ServiceHashes).Removed
+
+			running := make(map[values.ServiceName]struct{}, len(runtimeHashes))
+			for name := range runtimeHashes {
+				running[name] = struct{}{}
+			}
+
+			tg, err := phase.ResolveUpTargets(ws, orphans, running, req)
 			if err != nil {
 				return nil, err
 			}
@@ -283,6 +293,7 @@ func (s *TaskSession) Down(ctx context.Context, req requests.DownRequest) (<-cha
 	)
 	return s.launch(ctx, req.WorkspaceID,
 		func(ws workspace.Record) ([]phase.Phase, error) {
-			return phase.BuildDownPhase(req.WorkspaceID, ws, req.Services)
+			orphans := diff.ComputeDiff(s.rtRegistry.ListHashes(req.WorkspaceID), ws.ServiceHashes).Removed
+			return phase.BuildDownPhase(req.WorkspaceID, ws, req.Services, orphans)
 		})
 }

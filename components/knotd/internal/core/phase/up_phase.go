@@ -4,10 +4,8 @@ import (
 	"cmp"
 	"slices"
 
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core/diff"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/requests"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/graph"
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core/hashing"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry/workspace"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/values"
 )
@@ -20,20 +18,21 @@ type Targets struct {
 // ResolveUpTargets computes which services must be stopped and started.
 //
 // Semantics:
-//   - scope  = req.Services, or the whole manifest when empty (validated first).
-//   - start  = scope. The executor skips services already in the desired state,
+//   - scope = req.Services, or the whole manifest when empty (validated first).
+//   - start = scope. The executor skips services already in the desired state,
 //     so a service stopped during the stop phase is started again.
-//   - stop   = (prune ? orphans : ∅) ∪ (restart ? scope ∩ running : ∅).
+//   - stop = (prune ? orphans : ∅) ∪ (restart ? scope ∩ running : ∅).
 //     Restart never touches services outside scope, nor orphans.
 //
 // Output slices are fresh, deduplicated and sorted; actual ordering for
 // execution is the DAG engine's responsibility.
 func ResolveUpTargets(
 	ws workspace.Record,
-	rtHashes map[values.ServiceName]hashing.Hash,
+	orphans []values.ServiceName,
+	running map[values.ServiceName]struct{},
 	req requests.UpRequest,
 ) (Targets, error) {
-	// 1. Resolve and validate scope first (fail fast, no wasted diff work).
+	// 1. Resolve and validate scope first (fail fast, no wasted work).
 	scope, err := resolveScope(ws, req.Services)
 	if err != nil {
 		return Targets{}, err
@@ -45,16 +44,17 @@ func ResolveUpTargets(
 	// 2. Prune is intentionally global: orphans cannot be named in req.Services
 	//    because they are absent from the manifest.
 	if req.Prune {
-		tg.stop = append(tg.stop, diff.ComputeDiff(rtHashes, ws.ServiceHashes).Removed...)
+		tg.stop = append(tg.stop, orphans...)
 	}
 
-	// 3. Restart is scoped: only requested services that the daemon knows about.
+	// 3. Restart is scoped: only requested services that are currently running.
 	//    Not-running services in scope are simply started by `start`.
 	if req.Restart {
 		for _, name := range scope {
-			if _, running := rtHashes[name]; !running {
+			if _, isRunning := running[name]; !isRunning {
 				continue
 			}
+
 			tg.stop = append(tg.stop, name)
 			tg.start = append(tg.start, name)
 		}
@@ -62,6 +62,7 @@ func ResolveUpTargets(
 
 	tg.stop = uniqueSorted(tg.stop)
 	tg.start = uniqueStable(tg.start)
+
 	return tg, nil
 }
 
