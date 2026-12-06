@@ -172,6 +172,10 @@ func (s *TaskSession) launch(
 	wsID values.WorkspaceID,
 	build func(workspace.Record) ([]phase.Phase, error),
 ) (<-chan task.TaskEvent, error) {
+	if err := callerCtx.Err(); err != nil {
+		return nil, err
+	}
+
 	if err := s.beginWork(); err != nil {
 		return nil, err
 	}
