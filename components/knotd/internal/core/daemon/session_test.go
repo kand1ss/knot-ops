@@ -4,15 +4,16 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/requests"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/task"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/hashing"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/lock"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/phase"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
@@ -28,7 +29,7 @@ const failsafe = 10 * time.Second
 type env struct {
 	t       *testing.T
 	j       *journal
-	lock    *core.WorkspaceLock
+	lock    *lock.WorkspaceLock
 	wsReg   *fakeWsRegistry
 	rtReg   *fakeRtRegistry
 	rt      *fakeRuntime
@@ -56,7 +57,7 @@ func newSessEnv(t *testing.T) *env {
 
 	j := &journal{}
 	e := &env{
-		t: t, j: j, lock: core.NewWorkspaceLock(),
+		t: t, j: j, lock: lock.NewWorkspaceLock(),
 		wsReg: &fakeWsRegistry{recs: map[values.WorkspaceID]workspace.Record{}},
 		rtReg: &fakeRtRegistry{items: map[values.ServiceName]registry.ServiceHandle{}},
 		log:   m,
@@ -701,6 +702,122 @@ func TestSession_Up_EmitsTaskBlockedWhenWorkspaceBusy(t *testing.T) {
 		t.Errorf("TaskBlocked emitted %d times, want exactly 1", n)
 	}
 	done(t, evsB) // B must still run to completion after being unblocked
+	e.assertLockReleased(id)
+}
+
+func TestSession_Up_CanceledWhileWaitingForWorkspaceLock(t *testing.T) {
+	e := newSessEnv(t)
+	id, rev := e.commit(spec("slow"))
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	var startCount atomic.Int32
+	var once sync.Once
+
+	e.rt.onStart = func(
+		ctx context.Context,
+		_ values.ServiceName,
+	) error {
+		count := startCount.Add(1)
+
+		if count == 1 {
+			once.Do(func() {
+				close(entered)
+			})
+
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(failsafe):
+				return errors.New("holder was never released")
+			}
+		}
+
+		return nil
+	}
+
+	// Session A acquires the workspace lock and holds it in Runtime.Start.
+	chA, err := e.up(context.Background(), id, rev, false)
+	if err != nil {
+		t.Fatalf("Up A: %v", err)
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(failsafe):
+		t.Fatal("A never entered Runtime.Start")
+	}
+
+	// Session B targets the same workspace with a short deadline.
+	sessB := e.newSession()
+
+	ctxB, cancelB := context.WithTimeout(
+		context.Background(),
+		150*time.Millisecond,
+	)
+	defer cancelB()
+
+	type upResult struct {
+		ch  <-chan task.TaskEvent
+		err error
+	}
+
+	resB := make(chan upResult, 1)
+
+	go func() {
+		ch, err := sessB.Up(
+			ctxB,
+			requests.UpRequest{
+				WorkspaceId:      id,
+				ExpectedRevision: rev,
+			},
+		)
+		resB <- upResult{ch: ch, err: err}
+	}()
+
+	// B must return because its context expires, even though A
+	// continues holding the workspace lock.
+	select {
+	case r := <-resB:
+		if !errors.Is(r.err, context.DeadlineExceeded) {
+			t.Fatalf(
+				"Up B error = %v, want context.DeadlineExceeded",
+				r.err,
+			)
+		}
+
+		if r.ch != nil {
+			t.Fatal("Up B returned a non-nil event channel after cancellation")
+		}
+
+	case <-time.After(failsafe):
+		t.Fatal("Up B did not return after its context expired")
+	}
+
+	// B must not have reached Runtime.Start.
+	if got := startCount.Load(); got != 1 {
+		t.Fatalf("Runtime.Start called %d times, want exactly 1", got)
+	}
+
+	// A is still holding the lock until explicitly released.
+	close(release)
+
+	evsA := e.drain(chA)
+	if d := done(t, evsA); d.Started != 1 {
+		t.Fatalf("A done = %+v, want Started=1", d)
+	}
+
+	// Releasing A must not cause the canceled B to start later.
+	if got := startCount.Load(); got != 1 {
+		t.Fatalf(
+			"Runtime.Start called %d times after A completed, want exactly 1",
+			got,
+		)
+	}
+
 	e.assertLockReleased(id)
 }
 

@@ -7,12 +7,12 @@ import (
 	"log/slog"
 	"sync"
 
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/diff"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/requests"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/graph"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/hashing"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/lock"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/phase"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
@@ -35,7 +35,7 @@ type Daemon struct {
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 
-	wsLock     *core.WorkspaceLock
+	wsLock     *lock.WorkspaceLock
 	wsRegistry registry.WorkspaceRegistry
 	rtRegistry registry.RuntimeRegistry
 	logM       *logs.Manager
@@ -54,7 +54,7 @@ type Daemon struct {
 func NewDaemon(
 	wsRegistry registry.WorkspaceRegistry,
 	rtRegistry registry.RuntimeRegistry,
-	wsLock *core.WorkspaceLock,
+	wsLock *lock.WorkspaceLock,
 	runtime runtime.Runtime,
 	logM *logs.Manager,
 	supervisor Supervisor,

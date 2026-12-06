@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/task"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/hashing"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/lock"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/supervisor/runtime"
@@ -36,7 +36,7 @@ func (e emitter) emit(ev task.TaskEvent) {
 
 type Runner struct {
 	rtRegistry registry.RuntimeRegistry
-	wsLock     *core.WorkspaceLock
+	wsLock     *lock.WorkspaceLock
 	runtime    runtime.Runtime
 	logsM      *logs.Manager
 	logger     *slog.Logger
@@ -45,7 +45,7 @@ type Runner struct {
 
 func NewRunner(
 	rtRegistry registry.RuntimeRegistry,
-	wsLock *core.WorkspaceLock,
+	wsLock *lock.WorkspaceLock,
 	runtime runtime.Runtime,
 	logsM *logs.Manager,
 	rootCtx context.Context,

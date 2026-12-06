@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/requests"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/lock"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry/workspace"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/supervisor"
@@ -31,8 +31,8 @@ func newWorkspaceRegistry() registry.WorkspaceRegistry {
 	return workspace.NewInMemoryWorkspaceRegistry()
 }
 
-func newWorkspaceLock() *core.WorkspaceLock {
-	return core.NewWorkspaceLock()
+func newWorkspaceLock() *lock.WorkspaceLock {
+	return lock.NewWorkspaceLock()
 }
 
 func newManifest(specs ...domain.ServiceSpec) manifestT {
@@ -163,7 +163,7 @@ type dEnv struct {
 	ws   registry.WorkspaceRegistry
 	rt   *recordingRuntimeRegistry
 	sup  *fakeSupervisor
-	lock *core.WorkspaceLock
+	lock *lock.WorkspaceLock
 }
 
 func newEnv(t *testing.T) *dEnv { return newEnvWith(t, nil) }

@@ -1,6 +1,7 @@
-package core
+package lock
 
 import (
+	"context"
 	"sync"
 
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/values"
@@ -8,30 +9,41 @@ import (
 
 type WorkspaceLock struct {
 	mu    sync.Mutex
-	locks map[values.WorkspaceID]*sync.RWMutex
+	locks map[values.WorkspaceID]*workspaceRWLock
 }
 
 func NewWorkspaceLock() *WorkspaceLock {
 	return &WorkspaceLock{
-		locks: make(map[values.WorkspaceID]*sync.RWMutex),
+		locks: make(map[values.WorkspaceID]*workspaceRWLock),
 	}
 }
 
-func (l *WorkspaceLock) getOrCreate(id values.WorkspaceID) *sync.RWMutex {
+func (l *WorkspaceLock) getOrCreate(
+	id values.WorkspaceID,
+) *workspaceRWLock {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.mu.TryLock()
 
 	mtx, exists := l.locks[id]
 	if !exists {
-		mtx = &sync.RWMutex{}
+		mtx = newWorkspaceRWLock()
 		l.locks[id] = mtx
 	}
+
 	return mtx
 }
 
+func (l *WorkspaceLock) LockContext(
+	ctx context.Context,
+	id values.WorkspaceID,
+) error {
+	return l.getOrCreate(id).LockContext(ctx)
+}
+
 func (l *WorkspaceLock) Lock(id values.WorkspaceID) {
-	l.getOrCreate(id).Lock()
+	if err := l.LockContext(context.Background(), id); err != nil {
+		panic(err) // Background context is never canceled.
+	}
 }
 
 func (l *WorkspaceLock) TryLock(id values.WorkspaceID) bool {
@@ -42,8 +54,17 @@ func (l *WorkspaceLock) Unlock(id values.WorkspaceID) {
 	l.getOrCreate(id).Unlock()
 }
 
+func (l *WorkspaceLock) RLockContext(
+	ctx context.Context,
+	id values.WorkspaceID,
+) error {
+	return l.getOrCreate(id).RLockContext(ctx)
+}
+
 func (l *WorkspaceLock) RLock(id values.WorkspaceID) {
-	l.getOrCreate(id).RLock()
+	if err := l.RLockContext(context.Background(), id); err != nil {
+		panic(err)
+	}
 }
 
 func (l *WorkspaceLock) TryRLock(id values.WorkspaceID) bool {

@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/task"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/lock"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/supervisor/runtime"
@@ -161,7 +161,7 @@ type harness struct {
 	t            *testing.T
 	taskID       values.TaskID
 	wsID         values.WorkspaceID
-	lock         *core.WorkspaceLock
+	lock         *lock.WorkspaceLock
 	reg          *fakeRegistry
 	rt           *fakeRuntime
 	j            *journal
@@ -178,7 +178,7 @@ func newHarness(t *testing.T) *harness {
 	reg := newFakeRegistry()
 	log := newLogManager(t)
 	rt := &fakeRuntime{j: j, started: map[values.ServiceName]*fakeHandle{}, failStart: map[values.ServiceName]error{}}
-	lock := core.NewWorkspaceLock()
+	lock := lock.NewWorkspaceLock()
 	h := &harness{t: t, taskID: values.NewTaskID(), wsID: values.NewWorkspaceId(), lock: lock, reg: reg, rt: rt, j: j,
 		runner: NewRunner(reg, lock, rt, log, t.Context())}
 	h.execCtx, h.execCancel = context.WithCancel(context.Background())

@@ -7,9 +7,9 @@ import (
 	"log/slog"
 	"sync"
 
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/requests"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/task"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/lock"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/phase"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry/workspace"
@@ -42,7 +42,7 @@ type TaskSession struct {
 	runner     phase.Runner
 	wsRegistry registry.WorkspaceRegistry
 	rtRegistry registry.RuntimeRegistry
-	wsLock     *core.WorkspaceLock
+	wsLock     *lock.WorkspaceLock
 
 	lifecycleMu sync.Mutex
 	activeRuns  uint
@@ -59,7 +59,7 @@ func NewTask(
 	id values.TaskID,
 	wsRegistry registry.WorkspaceRegistry,
 	rtRegistry registry.RuntimeRegistry,
-	wsLock *core.WorkspaceLock,
+	wsLock *lock.WorkspaceLock,
 	runner phase.Runner,
 ) *TaskSession {
 	return &TaskSession{
@@ -130,32 +130,64 @@ func (s *TaskSession) Close() {
 }
 
 func (s *TaskSession) withWorkspaceLock(
+	ctx context.Context,
 	id values.WorkspaceID,
 	ev chan<- task.TaskEvent,
 	fn func(ws workspace.Record) (handoff bool, err error),
 ) error {
-	s.logger.Debug("trying to acquire workspace lock", "workspace", id.String())
+	s.logger.Debug(
+		"trying to acquire workspace lock",
+		"workspace", id.String(),
+	)
 
-	if notLocked := s.wsLock.TryLock(id); !notLocked {
-		s.logger.Debug("workspace lock is busy; waiting for lock", "workspace", id.String())
-		ev <- task.TaskBlocked{
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if !s.wsLock.TryLock(id) {
+		s.logger.Debug(
+			"workspace lock is busy; waiting for lock",
+			"workspace", id.String(),
+		)
+
+		select {
+		case ev <- task.TaskBlocked{
 			TaskID: s.id,
 			Reason: task.TaskBlockedReasonWorkspaceBusy,
+		}:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		s.wsLock.Lock(id)
+
+		if err := s.wsLock.LockContext(ctx, id); err != nil {
+			return err
+		}
 	}
-	s.logger.Debug("workspace lock acquired", "workspace", id.String())
+
+	s.logger.Debug(
+		"workspace lock acquired",
+		"workspace", id.String(),
+	)
 
 	handedOff := false
 	defer func() {
 		if !handedOff {
-			s.logger.Debug("releasing workspace lock", "workspace", id.String())
+			s.logger.Debug(
+				"releasing workspace lock",
+				"workspace", id.String(),
+			)
 			s.wsLock.Unlock(id)
-			s.logger.Debug("workspace lock released", "workspace", id.String())
-		} else {
-			s.logger.Debug("unlock handed off; skip releasing", "workspace", id.String())
+			s.logger.Debug(
+				"workspace lock released",
+				"workspace", id.String(),
+			)
 		}
 	}()
+
+	// Cancellation may race with successful acquisition.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	ws, exists := s.wsRegistry.Get(id)
 	if !exists {
@@ -190,7 +222,7 @@ func (s *TaskSession) launch(
 	}()
 
 	events := make(chan task.TaskEvent, 10)
-	err := s.withWorkspaceLock(wsID, events, func(ws workspace.Record) (bool, error) {
+	err := s.withWorkspaceLock(execCtx, wsID, events, func(ws workspace.Record) (bool, error) {
 		phases, err := build(ws)
 		if err != nil {
 			return false, err
@@ -205,18 +237,20 @@ func (s *TaskSession) launch(
 	return events, nil
 }
 
-func mergeContexts(parentCtx, secondaryCtx context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(parentCtx)
+func mergeContexts(
+	parentCtx context.Context,
+	secondaryCtx context.Context,
+) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(parentCtx)
 
-	go func() {
-		select {
-		case <-secondaryCtx.Done():
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
+	stop := context.AfterFunc(secondaryCtx, func() {
+		cancel(context.Cause(secondaryCtx))
+	})
 
-	return ctx, cancel
+	return ctx, func() {
+		stop()
+		cancel(context.Canceled)
+	}
 }
 
 // Up validates the request, builds the launch plan, and hands off execution
