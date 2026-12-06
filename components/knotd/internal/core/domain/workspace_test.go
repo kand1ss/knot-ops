@@ -339,3 +339,152 @@ func TestWorkspaceManifest_ServiceNames(t *testing.T) {
 		}
 	})
 }
+
+func newCopyTestService(name string) ServiceSpec {
+	dependency := values.ServiceName("database")
+
+	return ServiceSpec{
+		Name: values.ServiceName(name),
+		Depends: []values.ServiceName{
+			dependency,
+		},
+		Env: map[string]string{
+			"MODE": "production",
+		},
+	}
+}
+
+func TestWorkspaceManifest_NewWorkspaceManifestCopiesInput(t *testing.T) {
+	service := newCopyTestService("api")
+	manifest := NewWorkspaceManifest(service)
+
+	// Mutate the original input after construction.
+	service.Depends[0] = values.ServiceName("changed")
+	service.Env["MODE"] = "changed"
+
+	got, err := manifest.Get(values.ServiceName("api"))
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+
+	if got.Depends[0] != values.ServiceName("database") {
+		t.Errorf("Depends[0] = %q, want %q",
+			got.Depends[0], "database")
+	}
+
+	if got.Env["MODE"] != "production" {
+		t.Errorf("Env[MODE] = %q, want %q",
+			got.Env["MODE"], "production")
+	}
+}
+
+func TestWorkspaceManifest_AppendCopiesInput(t *testing.T) {
+	manifest := NewWorkspaceManifest()
+
+	service := newCopyTestService("api")
+	manifest.Append(service)
+
+	// Mutate the original input after Append.
+	service.Depends[0] = values.ServiceName("changed")
+	service.Env["MODE"] = "changed"
+
+	got, err := manifest.Get(values.ServiceName("api"))
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+
+	if got.Depends[0] != values.ServiceName("database") {
+		t.Errorf("Depends[0] = %q, want %q",
+			got.Depends[0], "database")
+	}
+
+	if got.Env["MODE"] != "production" {
+		t.Errorf("Env[MODE] = %q, want %q",
+			got.Env["MODE"], "production")
+	}
+}
+
+func TestWorkspaceManifest_GetReturnsCopy(t *testing.T) {
+	manifest := NewWorkspaceManifest(newCopyTestService("api"))
+
+	got, err := manifest.Get(values.ServiceName("api"))
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+
+	// Mutate the returned value.
+	got.Depends[0] = values.ServiceName("changed")
+	got.Env["MODE"] = "changed"
+
+	// The manifest must remain unchanged.
+	again, err := manifest.Get(values.ServiceName("api"))
+	if err != nil {
+		t.Fatalf("second Get() error = %v", err)
+	}
+
+	if again.Depends[0] != values.ServiceName("database") {
+		t.Errorf("Depends[0] = %q, want %q",
+			again.Depends[0], "database")
+	}
+
+	if again.Env["MODE"] != "production" {
+		t.Errorf("Env[MODE] = %q, want %q",
+			again.Env["MODE"], "production")
+	}
+}
+
+func TestWorkspaceManifest_ServicesReturnsCopies(t *testing.T) {
+	manifest := NewWorkspaceManifest(newCopyTestService("api"))
+
+	services := manifest.Services()
+	if len(services) != 1 {
+		t.Fatalf("Services() returned %d services, want 1", len(services))
+	}
+
+	services[0].Depends[0] = values.ServiceName("changed")
+	services[0].Env["MODE"] = "changed"
+
+	again := manifest.Services()
+	if again[0].Depends[0] != values.ServiceName("database") {
+		t.Errorf("Depends[0] = %q, want %q",
+			again[0].Depends[0], "database")
+	}
+
+	if again[0].Env["MODE"] != "production" {
+		t.Errorf("Env[MODE] = %q, want %q",
+			again[0].Env["MODE"], "production")
+	}
+}
+
+func TestWorkspaceManifest_SpecWavesReturnsCopies(t *testing.T) {
+	manifest := NewWorkspaceManifest(newCopyTestService("api"))
+
+	waves, err := manifest.SpecWaves([][]values.ServiceName{
+		{values.ServiceName("api")},
+	})
+	if err != nil {
+		t.Fatalf("SpecWaves() error = %v", err)
+	}
+
+	if len(waves) != 1 || len(waves[0]) != 1 {
+		t.Fatalf("unexpected waves structure: %#v", waves)
+	}
+
+	waves[0][0].Depends[0] = values.ServiceName("changed")
+	waves[0][0].Env["MODE"] = "changed"
+
+	again, err := manifest.Get(values.ServiceName("api"))
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+
+	if again.Depends[0] != values.ServiceName("database") {
+		t.Errorf("Depends[0] = %q, want %q",
+			again.Depends[0], "database")
+	}
+
+	if again.Env["MODE"] != "production" {
+		t.Errorf("Env[MODE] = %q, want %q",
+			again.Env["MODE"], "production")
+	}
+}

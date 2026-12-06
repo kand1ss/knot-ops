@@ -1,6 +1,8 @@
 package workspace
 
 import (
+	"maps"
+
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/hashing"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/values"
@@ -28,4 +30,17 @@ func BuildWorkspaceRecord(manifest domain.WorkspaceManifest) (Record, error) {
 
 func (r *Record) Equals(to Record) bool {
 	return r.Hash == to.Hash
+}
+
+func (r *Record) Clone() Record {
+	if r == nil {
+		return Record{}
+	}
+
+	dst := *r
+
+	dst.Manifest = r.Manifest.Clone()
+	dst.ServiceHashes = maps.Clone(r.ServiceHashes)
+
+	return dst
 }

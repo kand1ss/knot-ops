@@ -1,6 +1,11 @@
 package domain
 
-import "github.com/kand1ss/knot-ops/components/knotd/internal/core/values"
+import (
+	"maps"
+	"slices"
+
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/values"
+)
 
 type ServiceStatus int
 
@@ -19,6 +24,19 @@ type ServiceSpec struct {
 	Depends   []values.ServiceName
 
 	Env map[string]string
+}
+
+func (s *ServiceSpec) Clone() ServiceSpec {
+	if s == nil {
+		return ServiceSpec{}
+	}
+
+	dst := *s
+
+	dst.Depends = slices.Clone(s.Depends)
+	dst.Env = maps.Clone(s.Env)
+
+	return dst
 }
 
 type ServiceSnapshot struct {

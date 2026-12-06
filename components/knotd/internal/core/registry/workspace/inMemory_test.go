@@ -250,3 +250,188 @@ func TestInMemoryWorkspaceRegistry_Isolation(t *testing.T) {
 		assertRecordEqual(t, record, got)
 	}
 }
+
+func newTestRecord(t *testing.T) Record {
+	t.Helper()
+
+	dependency := values.ServiceName("database")
+
+	manifest := domain.NewWorkspaceManifest(domain.ServiceSpec{
+		Name: values.ServiceName("api"),
+		Depends: []values.ServiceName{
+			dependency,
+		},
+		Env: map[string]string{
+			"MODE": "production",
+		},
+	})
+
+	record, err := BuildWorkspaceRecord(manifest)
+	if err != nil {
+		t.Fatalf("BuildWorkspaceRecord() error = %v", err)
+	}
+
+	return record
+}
+
+func TestInMemoryWorkspaceRegistry_CommitCopiesRecord(t *testing.T) {
+	registry := &InMemoryWorkspaceRegistry{
+		workspaces: make(map[values.WorkspaceID]Record),
+	}
+
+	id := values.NewWorkspaceId()
+	record := newTestRecord(t)
+
+	if err := registry.Commit(id, record); err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+
+	// Mutate the original record after Commit.
+	delete(record.ServiceHashes, values.ServiceName("api"))
+
+	// Mutate the original manifest through its public API.
+	record.Manifest.Append(domain.ServiceSpec{
+		Name: values.ServiceName("worker"),
+	})
+
+	got, ok := registry.Get(id)
+	if !ok {
+		t.Fatal("Get() returned false, want true")
+	}
+
+	if _, exists := got.ServiceHashes[values.ServiceName("api")]; !exists {
+		t.Error("stored record lost api ServiceHash after original map mutation")
+	}
+
+	if _, err := got.Manifest.Get(values.ServiceName("worker")); err == nil {
+		t.Error("stored manifest contains worker after original manifest mutation")
+	}
+}
+
+func TestInMemoryWorkspaceRegistry_CommitCopiesNestedServiceData(t *testing.T) {
+	registry := &InMemoryWorkspaceRegistry{
+		workspaces: make(map[values.WorkspaceID]Record),
+	}
+
+	id := values.NewWorkspaceId()
+	record := newTestRecord(t)
+
+	if err := registry.Commit(id, record); err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+
+	// Mutate nested data through the original manifest.
+	original, err := record.Manifest.Get(values.ServiceName("api"))
+	if err != nil {
+		t.Fatalf("Manifest.Get() error = %v", err)
+	}
+
+	original.Depends[0] = values.ServiceName("changed")
+	original.Env["MODE"] = "changed"
+
+	got, ok := registry.Get(id)
+	if !ok {
+		t.Fatal("Get() returned false, want true")
+	}
+
+	service, err := got.Manifest.Get(values.ServiceName("api"))
+	if err != nil {
+		t.Fatalf("stored Manifest.Get() error = %v", err)
+	}
+
+	if service.Depends[0] != values.ServiceName("database") {
+		t.Errorf("Depends[0] = %q, want %q",
+			service.Depends[0], "database")
+	}
+
+	if service.Env["MODE"] != "production" {
+		t.Errorf("Env[MODE] = %q, want %q",
+			service.Env["MODE"], "production")
+	}
+}
+
+func TestInMemoryWorkspaceRegistry_GetReturnsCopy(t *testing.T) {
+	registry := &InMemoryWorkspaceRegistry{
+		workspaces: make(map[values.WorkspaceID]Record),
+	}
+
+	id := values.NewWorkspaceId()
+	record := newTestRecord(t)
+
+	if err := registry.Commit(id, record); err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+
+	got, ok := registry.Get(id)
+	if !ok {
+		t.Fatal("Get() returned false, want true")
+	}
+
+	// Mutate the returned record.
+	delete(got.ServiceHashes, values.ServiceName("api"))
+
+	got.Manifest.Append(domain.ServiceSpec{
+		Name: values.ServiceName("worker"),
+	})
+
+	// Retrieve the record again.
+	again, ok := registry.Get(id)
+	if !ok {
+		t.Fatal("second Get() returned false, want true")
+	}
+
+	if _, exists := again.ServiceHashes[values.ServiceName("api")]; !exists {
+		t.Error("stored record lost api ServiceHash after Get() result mutation")
+	}
+
+	if _, err := again.Manifest.Get(values.ServiceName("worker")); err == nil {
+		t.Error("stored manifest contains worker after Get() result mutation")
+	}
+}
+
+func TestInMemoryWorkspaceRegistry_GetReturnsIndependentNestedData(t *testing.T) {
+	registry := &InMemoryWorkspaceRegistry{
+		workspaces: make(map[values.WorkspaceID]Record),
+	}
+
+	id := values.NewWorkspaceId()
+	record := newTestRecord(t)
+
+	if err := registry.Commit(id, record); err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+
+	got, ok := registry.Get(id)
+	if !ok {
+		t.Fatal("Get() returned false, want true")
+	}
+
+	service, err := got.Manifest.Get(values.ServiceName("api"))
+	if err != nil {
+		t.Fatalf("Manifest.Get() error = %v", err)
+	}
+
+	// Mutate nested data returned by Get().
+	service.Depends[0] = values.ServiceName("changed")
+	service.Env["MODE"] = "changed"
+
+	again, ok := registry.Get(id)
+	if !ok {
+		t.Fatal("second Get() returned false, want true")
+	}
+
+	storedService, err := again.Manifest.Get(values.ServiceName("api"))
+	if err != nil {
+		t.Fatalf("stored Manifest.Get() error = %v", err)
+	}
+
+	if storedService.Depends[0] != values.ServiceName("database") {
+		t.Errorf("Depends[0] = %q, want %q",
+			storedService.Depends[0], "database")
+	}
+
+	if storedService.Env["MODE"] != "production" {
+		t.Errorf("Env[MODE] = %q, want %q",
+			storedService.Env["MODE"], "production")
+	}
+}

@@ -20,7 +20,7 @@ func NewInMemoryWorkspaceRegistry() *InMemoryWorkspaceRegistry {
 func (i *InMemoryWorkspaceRegistry) Commit(id values.WorkspaceID, record Record) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.workspaces[id] = record
+	i.workspaces[id] = record.Clone()
 	return nil
 }
 
@@ -28,5 +28,5 @@ func (i *InMemoryWorkspaceRegistry) Get(id values.WorkspaceID) (Record, bool) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	m, ok := i.workspaces[id]
-	return m, ok
+	return m.Clone(), ok
 }

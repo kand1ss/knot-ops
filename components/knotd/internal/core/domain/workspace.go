@@ -31,12 +31,24 @@ func NewWorkspaceManifest(services ...ServiceSpec) WorkspaceManifest {
 	return manifest
 }
 
+func (w *WorkspaceManifest) Clone() WorkspaceManifest {
+	dst := WorkspaceManifest{
+		services: make(map[values.ServiceName]ServiceSpec, len(w.services)),
+	}
+
+	for name, spec := range w.services {
+		dst.services[name] = spec.Clone()
+	}
+
+	return dst
+}
+
 func (w *WorkspaceManifest) Append(service ServiceSpec) {
 	if w.services == nil {
 		w.services = make(map[values.ServiceName]ServiceSpec)
 	}
 
-	w.services[service.Name] = service
+	w.services[service.Name] = service.Clone()
 }
 
 func (w *WorkspaceManifest) Get(name values.ServiceName) (ServiceSpec, error) {
@@ -45,7 +57,7 @@ func (w *WorkspaceManifest) Get(name values.ServiceName) (ServiceSpec, error) {
 		return ServiceSpec{}, ErrServiceNotInManifest{Service: name}
 	}
 
-	return service, nil
+	return service.Clone(), nil
 }
 
 func (w *WorkspaceManifest) SpecWaves(waves [][]values.ServiceName) ([][]ServiceSpec, error) {
@@ -65,11 +77,13 @@ func (w *WorkspaceManifest) SpecWaves(waves [][]values.ServiceName) ([][]Service
 }
 
 func (w *WorkspaceManifest) Services() []ServiceSpec {
-	values := make([]ServiceSpec, 0, len(w.services))
-	for _, v := range w.services {
-		values = append(values, v)
+	services := make([]ServiceSpec, 0, len(w.services))
+
+	for _, service := range w.services {
+		services = append(services, service.Clone())
 	}
-	return values
+
+	return services
 }
 
 func (w *WorkspaceManifest) ServiceNames() []values.ServiceName {
