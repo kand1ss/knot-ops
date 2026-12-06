@@ -452,7 +452,7 @@ func TestSession_Cancel_StopsRunAndReleasesLock(t *testing.T) {
 		t.Fatalf("Up: %v", err)
 	}
 	<-entered
-	e.sess.Cancel()
+	e.sess.Close()
 
 	evs := e.drain(ch)
 	if d := done(t, evs); d.Started != 0 {
@@ -552,17 +552,24 @@ func TestSession_Up_DoesNotReturnBeforePlanIsBuilt_NoPartialEventsOnError(t *tes
 	}
 }
 
-func TestSession_IsOneShot_SecondRunOnSameSessionFails(t *testing.T) {
+func TestSession_AllowsSequentialRuns(t *testing.T) {
 	e := newSessEnv(t)
 	id, rev := e.commit(spec("api"))
+
 	ch, err := e.up(context.Background(), id, rev, false)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("first Up: %v", err)
 	}
-	e.drain(ch)
+	if d := done(t, e.drain(ch)); d.Started != 1 || d.Failed != 0 {
+		t.Fatalf("first Up done = %+v", d)
+	}
 
-	if _, err := e.up(context.Background(), id, rev, false); !errors.Is(err, ErrSessionClosed) {
-		t.Fatalf("want ErrSessionClosed, got %v", err)
+	ch, err = e.up(context.Background(), id, rev, false)
+	if err != nil {
+		t.Fatalf("second Up: %v", err)
+	}
+	if d := done(t, e.drain(ch)); d.Skipped != 1 || d.Failed != 0 {
+		t.Fatalf("second Up done = %+v", d)
 	}
 }
 

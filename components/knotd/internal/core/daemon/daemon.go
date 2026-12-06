@@ -342,7 +342,7 @@ func (d *Daemon) CreateTask() (*TaskSession, error) {
 
 	runner := phase.NewRunner(d.rtRegistry, d.wsLock, d.runtime, d.logM, d.rootCtx)
 	session := NewTask(sCtx, sCancel, sID, d.wsRegistry, d.rtRegistry, d.wsLock, runner)
-	stop := context.AfterFunc(sCtx, session.cancel)
+	stop := context.AfterFunc(sCtx, session.Close)
 
 	d.sessWG.Add(1)
 	var once sync.Once
@@ -354,6 +354,7 @@ func (d *Daemon) CreateTask() (*TaskSession, error) {
 			delete(d.sessions, sID)
 			d.mu.Unlock()
 			d.sessWG.Done()
+			d.logger.Info("task done; remove")
 		})
 	}
 	d.sessions[sID] = session

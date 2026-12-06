@@ -818,6 +818,23 @@ func TestSession_OnDoneIsIdempotent(t *testing.T) {
 	s.onDone()
 }
 
+func TestSession_CancelIsIdempotent(t *testing.T) {
+	e := newEnv(t)
+	e.start(t)
+
+	s, err := e.d.CreateTask()
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	s.Close()
+	s.Close()
+
+	if got := len(e.d.ListTasks()); got != 0 {
+		t.Errorf("sessions after Cancel = %d, want 0", got)
+	}
+}
+
 // ===========================================================================
 // Lifecycle: Start / Ready / Shutdown
 // ===========================================================================
@@ -898,22 +915,32 @@ func TestShutdown_WaitsForActiveSessions(t *testing.T) {
 		t.Fatalf("CreateTask: %v", err)
 	}
 
+	if err := s.beginWork(); err != nil {
+		t.Fatalf("beginWork: %v", err)
+	}
+
 	done := make(chan error, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(
+			context.Background(),
+			10*time.Second,
+		)
 		defer cancel()
+
 		done <- e.d.Shutdown(ctx)
 	}()
-	eventually(t, func() bool { return isStopping(e.d) }, "daemon to enter stopping state")
+
+	eventually(t, func() bool {
+		return isStopping(e.d)
+	}, "daemon to enter stopping state")
 
 	select {
 	case err := <-done:
-		s.onDone()
-		t.Fatalf("Shutdown returned (%v) while a session was still active", err)
+		t.Fatalf("Shutdown returned (%v) while work was still active", err)
 	case <-time.After(negWindow):
 	}
 
-	s.onDone()
+	s.finishWork()
 
 	select {
 	case err := <-done:
@@ -921,7 +948,7 @@ func TestShutdown_WaitsForActiveSessions(t *testing.T) {
 			t.Errorf("Shutdown: %v", err)
 		}
 	case <-time.After(posTimeout):
-		t.Fatal("Shutdown did not return after the last session finished")
+		t.Fatal("Shutdown did not return after the last operation finished")
 	}
 }
 
@@ -934,14 +961,56 @@ func TestShutdown_DeadlineExceededWhenSessionNeverFinishes(t *testing.T) {
 		t.Fatalf("CreateTask: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	if err := s.beginWork(); err != nil {
+		t.Fatalf("beginWork: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		50*time.Millisecond,
+	)
 	defer cancel()
+
 	err = e.d.Shutdown(ctx)
 
 	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("err = %v, want context.DeadlineExceeded", err)
+		t.Errorf("Shutdown error = %v, want context.DeadlineExceeded", err)
 	}
-	s.onDone() // let the cleanup Shutdown complete
+
+	// Завершаем искусственно удерживаемую операцию,
+	// чтобы не оставить сессию незавершённой для cleanup.
+	s.finishWork()
+}
+
+func TestShutdown_RetiresIdleSessions(t *testing.T) {
+	e := newEnv(t)
+	e.start(t)
+
+	s, err := e.d.CreateTask()
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	if got := len(e.d.ListTasks()); got != 1 {
+		t.Fatalf("sessions before shutdown = %d, want 1", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), posTimeout)
+	defer cancel()
+
+	if err := e.d.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown with idle session: %v", err)
+	}
+
+	if got := len(e.d.ListTasks()); got != 0 {
+		t.Errorf("sessions after shutdown = %d, want 0", got)
+	}
+
+	if err := e.d.Shutdown(ctx); err != nil {
+		t.Errorf("second Shutdown: %v", err)
+	}
+
+	_ = s
 }
 
 // Linearisation-point test for the comment in Shutdown: a CreateTask racing

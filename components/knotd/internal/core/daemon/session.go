@@ -36,16 +36,19 @@ var ErrSessionClosed = errors.New("failed executing: session already closed")
 type TaskSession struct {
 	id values.TaskID
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx       context.Context
+	cancelCtx context.CancelFunc
 
 	runner     phase.Runner
 	wsRegistry registry.WorkspaceRegistry
 	rtRegistry registry.RuntimeRegistry
 	wsLock     *core.WorkspaceLock
 
-	onDone   func()
-	doneOnce sync.Once
+	lifecycleMu sync.Mutex
+	activeRuns  uint
+	closing     bool
+	onDone      func()
+	doneOnce    sync.Once
 
 	logger *slog.Logger
 }
@@ -61,7 +64,7 @@ func NewTask(
 ) *TaskSession {
 	return &TaskSession{
 		ctx:        ctx,
-		cancel:     cancel,
+		cancelCtx:  cancel,
 		id:         id,
 		wsRegistry: wsRegistry,
 		rtRegistry: rtRegistry,
@@ -71,13 +74,59 @@ func NewTask(
 	}
 }
 
-func (s *TaskSession) Cancel() {
+func (s *TaskSession) beginWork() error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
+	if s.closing || s.ctx.Err() != nil {
+		return ErrSessionClosed
+	}
+
+	s.activeRuns++
+	return nil
+}
+
+func (s *TaskSession) finishWork() {
+	s.lifecycleMu.Lock()
+
+	if s.activeRuns <= 0 {
+		s.lifecycleMu.Unlock()
+		panic("task session: activeRuns underflow")
+	}
+
+	s.activeRuns--
+	shouldFinalize := s.closing && s.activeRuns == 0
+
+	s.lifecycleMu.Unlock()
+
+	if shouldFinalize {
+		s.finalize()
+	}
+}
+
+func (s *TaskSession) retire() {
+	s.lifecycleMu.Lock()
+	s.closing = true
+	shouldFinalize := s.activeRuns == 0
+	s.lifecycleMu.Unlock()
+
+	s.cancelCtx()
+
+	if shouldFinalize {
+		s.finalize()
+	}
+}
+
+func (s *TaskSession) finalize() {
 	s.doneOnce.Do(func() {
 		if s.onDone != nil {
-			s.onDone() // remove from registry first
+			s.onDone()
 		}
-		s.cancel() // then release ctx-bound resources
 	})
+}
+
+func (s *TaskSession) Close() {
+	s.retire()
 }
 
 func (s *TaskSession) withWorkspaceLock(
@@ -123,8 +172,8 @@ func (s *TaskSession) launch(
 	wsID values.WorkspaceID,
 	build func(workspace.Record) ([]phase.Phase, error),
 ) (<-chan task.TaskEvent, error) {
-	if s.ctx.Err() != nil {
-		return nil, ErrSessionClosed
+	if err := s.beginWork(); err != nil {
+		return nil, err
 	}
 
 	execCtx, cancel := mergeContexts(s.ctx, callerCtx)
@@ -132,7 +181,7 @@ func (s *TaskSession) launch(
 	defer func() {
 		if !handedOff {
 			cancel()
-			s.Cancel()
+			s.finishWork()
 		}
 	}()
 
@@ -143,7 +192,7 @@ func (s *TaskSession) launch(
 			return false, err
 		}
 		handedOff = true
-		go s.runner.Execute(execCtx, callerCtx, cancel, s.id, wsID, phases, events, s.Cancel)
+		go s.runner.Execute(execCtx, callerCtx, cancel, s.id, wsID, phases, events, s.finishWork)
 		return true, nil
 	})
 	if err != nil {
