@@ -552,6 +552,47 @@ func TestSession_Up_DoesNotReturnBeforePlanIsBuilt_NoPartialEventsOnError(t *tes
 	}
 }
 
+func TestSession_CloseDoesNotRetireActiveRun(t *testing.T) {
+	e := newSessEnv(t)
+
+	done := make(chan struct{})
+	e.sess.onDone = func() {
+		close(done)
+	}
+
+	if err := e.sess.beginWork(); err != nil {
+		t.Fatalf("beginWork: %v", err)
+	}
+
+	e.sess.Close()
+
+	// Close must cancel the session context immediately.
+	if e.sess.ctx.Err() == nil {
+		t.Fatal("session context was not canceled")
+	}
+
+	// But the session must remain alive while a run is active.
+	select {
+	case <-done:
+		t.Fatal("onDone called while a run was still active")
+	default:
+	}
+
+	// New work must be rejected after Close.
+	if err := e.sess.beginWork(); !errors.Is(err, ErrSessionClosed) {
+		t.Fatalf("beginWork after Close = %v, want ErrSessionClosed", err)
+	}
+
+	// Finishing the last run must trigger finalization.
+	e.sess.finishWork()
+
+	select {
+	case <-done:
+	case <-time.After(posTimeout):
+		t.Fatal("onDone was not called after the last run finished")
+	}
+}
+
 func TestSession_AllowsSequentialRuns(t *testing.T) {
 	e := newSessEnv(t)
 	id, rev := e.commit(spec("api"))

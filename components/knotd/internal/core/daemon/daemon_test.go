@@ -1013,6 +1013,72 @@ func TestShutdown_RetiresIdleSessions(t *testing.T) {
 	_ = s
 }
 
+func TestSession_CanceledDownRemainsRegisteredUntilRunnerExits(t *testing.T) {
+	e := newEnv(t)
+	e.start(t)
+
+	s, err := e.d.CreateTask()
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	// Simulate an accepted Down operation whose Runner has not exited yet.
+	if err := s.beginWork(); err != nil {
+		t.Fatalf("beginWork: %v", err)
+	}
+
+	if got := len(e.d.ListTasks()); got != 1 {
+		t.Fatalf("registered sessions = %d, want 1", got)
+	}
+
+	// Client cancels the session while Down is still executing.
+	s.Close()
+
+	// Cancellation must not remove the session prematurely.
+	if got := len(e.d.ListTasks()); got != 1 {
+		t.Fatalf("registered sessions after Close = %d, want 1", got)
+	}
+
+	// Shutdown must still wait for the active Runner.
+	shutdownDone := make(chan error, 1)
+
+	go func() {
+		ctx, cancel := context.WithTimeout(
+			context.Background(),
+			10*time.Second,
+		)
+		defer cancel()
+
+		shutdownDone <- e.d.Shutdown(ctx)
+	}()
+
+	eventually(t, func() bool {
+		return isStopping(e.d)
+	}, "daemon to enter stopping state")
+
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("Shutdown returned before Runner exited: %v", err)
+	case <-time.After(negWindow):
+	}
+
+	// Simulate Runner exit after it has released WorkspaceLock.
+	s.finishWork()
+
+	select {
+	case err := <-shutdownDone:
+		if err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+	case <-time.After(posTimeout):
+		t.Fatal("Shutdown did not return after Runner exited")
+	}
+
+	if got := len(e.d.ListTasks()); got != 0 {
+		t.Fatalf("registered sessions after Shutdown = %d, want 0", got)
+	}
+}
+
 // Linearisation-point test for the comment in Shutdown: a CreateTask racing
 // Shutdown must either fail with ErrDaemonStopping or be fully tracked by
 // sessWG - never trigger "WaitGroup misuse: Add called concurrently with Wait".
