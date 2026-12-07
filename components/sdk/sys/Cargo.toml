@@ -18,7 +18,7 @@ tracing = "0.1.44"
 async-trait = "0.1.89"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
