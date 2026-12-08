@@ -5,6 +5,7 @@ package process
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -15,6 +16,8 @@ import (
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	shellquote "github.com/kballard/go-shellquote"
 )
+
+type pgroup struct{ pgid int }
 
 // buildCommand prepares an *exec.Cmd to run a service on Unix systems.
 //
@@ -57,20 +60,27 @@ func buildCommand(service domain.ServiceSpec, std *logs.Stdio) (*exec.Cmd, error
 	return cmd, nil
 }
 
-// attachToContainer is a no-op on unix: process-group signaling (see
-// terminateGraceful/killForceful below) already covers the whole tree
-// spawned under the shell, so there's no extra containment to set up.
-func attachToContainer(_ *exec.Cmd) (processContainer, error) {
-	return nil, nil
+func attachToContainer(cmd *exec.Cmd) (processContainer, error) {
+	return &pgroup{pgid: cmd.Process.Pid}, nil
 }
 
 func resumeProcess(_ int) error {
 	return nil
 }
 
-// releaseContainer is a no-op on unix — there's no container-side handle
-// to release; the process group itself needs no explicit cleanup.
-func releaseContainer(_ processContainer) {}
+// releaseContainer sweeps stragglers once the leader is reaped.
+// While any member lives the kernel keeps the pgid reserved, so the signal
+// cannot hit an unrelated group; the residual window ("group already empty
+// + pid reused") is microseconds. ESRCH == nothing left == success.
+func releaseContainer(c processContainer) {
+	g, ok := c.(*pgroup)
+	if !ok || g == nil {
+		return
+	}
+	if err := syscall.Kill(-g.pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		slog.Warn("process runtime: failed to sweep process group", "pgid", g.pgid, "error", err)
+	}
+}
 
 // terminateGraceful signals the whole process group, not just the direct
 // child. Even with buildCommand's "exec" guaranteeing sh and the payload

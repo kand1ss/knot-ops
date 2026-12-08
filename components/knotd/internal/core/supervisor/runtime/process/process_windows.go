@@ -72,15 +72,6 @@ type windowsJob struct {
 // os.Process does not expose the process handle CreateProcess originally
 // returned, so we reopen one by PID with just enough access rights to do
 // the assignment.
-//
-// Known residual race: any child cmd.exe spawns *before* this function
-// completes will not be a job member (job membership is not retroactive).
-// Closing it fully would require creating cmd.exe CREATE_SUSPENDED and
-// resuming it only after assignment, which needs the CreateProcess thread
-// handle — something os/exec does not expose. In practice cmd.exe spends
-// measurable time on its own startup before it spawns the payload, so the
-// window is small; it is not eliminated, and that's stated here rather
-// than silently assumed away.
 func attachToContainer(cmd *exec.Cmd) (processContainer, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {

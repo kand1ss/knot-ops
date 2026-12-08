@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -1134,4 +1135,202 @@ func waitUntil(timeout, pollInterval time.Duration, condition func() bool) bool 
 		time.Sleep(pollInterval)
 	}
 	return condition()
+}
+
+const (
+	orphanPIDFileEnv = "KNOT_ORPHAN_PID_FILE"
+	// Helpers kill themselves if the test fails to: no process outlives the suite.
+	orphanSafetyNet = 2 * time.Minute
+
+	modeLeaderExit = "ORPHAN_LEADER_EXIT" // spawns child, waits for its PID report, exits
+	modeLeaderWait = "ORPHAN_LEADER_WAIT" // spawns child, waits for its PID report, then idles
+	modeChild      = "ORPHAN_CHILD"       // reports PID, idles
+)
+
+// TestOrphanTreeHelperProcess is a re-exec target, not a real test: it is a
+// no-op unless invoked with one of the mode arguments (same convention as
+// TestHelperProcess). The leader's own children inherit its stdio, so the
+// tree holds the service's log pipes exactly like a real service tree does.
+func TestOrphanTreeHelperProcess(t *testing.T) {
+	var mode string
+	for _, arg := range os.Args {
+		switch arg {
+		case modeLeaderExit, modeLeaderWait, modeChild:
+			mode = arg
+		}
+	}
+	if mode == "" {
+		return
+	}
+
+	pidFile := os.Getenv(orphanPIDFileEnv)
+	if pidFile == "" {
+		fmt.Fprintf(os.Stderr, "orphan helper: %s is not set\n", orphanPIDFileEnv)
+		os.Exit(2)
+	}
+
+	if mode == modeChild {
+		// Atomic publish: readers never observe a partially written PID.
+		tmp := pidFile + ".tmp"
+		if err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+			os.Exit(3)
+		}
+		if err := os.Rename(tmp, pidFile); err != nil {
+			os.Exit(3)
+		}
+		time.Sleep(orphanSafetyNet)
+		os.Exit(0)
+	}
+
+	self, err := os.Executable()
+	if err != nil {
+		os.Exit(4)
+	}
+	child := exec.Command(self, "-test.run=TestOrphanTreeHelperProcess", "--", modeChild)
+	child.Stdout, child.Stderr = os.Stdout, os.Stderr
+	if err := child.Start(); err != nil {
+		os.Exit(5)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if data, err := os.ReadFile(pidFile); err == nil && len(data) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			os.Exit(6)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if mode == modeLeaderExit {
+		os.Exit(0) // the child is now an orphan
+	}
+	time.Sleep(orphanSafetyNet)
+	os.Exit(0)
+}
+
+func orphanSpec(t *testing.T, mode, pidFile string) domain.ServiceSpec {
+	t.Helper()
+
+	execPath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	return domain.ServiceSpec{
+		Name: "orphan-tree",
+		// %q matches helperSpecWithArgs; the unanchored -test.run pattern avoids
+		// '^' which is cmd.exe's escape character on Windows.
+		Command: fmt.Sprintf("%q -test.run=TestOrphanTreeHelperProcess -- %s", execPath, mode),
+		Env:     map[string]string{orphanPIDFileEnv: pidFile},
+	}
+}
+
+func waitForOrphanPID(t *testing.T, pidFile string) int {
+	t.Helper()
+
+	var pid int
+	ok := waitUntil(15*time.Second, 10*time.Millisecond, func() bool {
+		data, err := os.ReadFile(pidFile)
+		if err != nil || len(data) == 0 {
+			return false
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil {
+			return false
+		}
+		pid = n
+		return true
+	})
+	if !ok {
+		t.Fatalf("timed out waiting for the grandchild to report its pid (%s)", pidFile)
+	}
+	return pid
+}
+
+// killLeakedOrphan is a safety net so a failing test never leaks processes.
+func killLeakedOrphan(pid int) {
+	if !processAlive(pid) {
+		return
+	}
+	if p, err := os.FindProcess(pid); err == nil {
+		_ = p.Kill()
+	}
+}
+
+// Invariant: a service's process tree never outlives its leader. Holds on unix
+// (process-group sweep) and on Windows (Job Object).
+func TestProcessRuntime_ChildrenDoNotOutliveLeader(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		mode       string
+		stopLeader bool
+	}{
+		{name: "leader exits on its own", mode: modeLeaderExit},
+		{name: "leader stopped explicitly", mode: modeLeaderWait, stopLeader: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			rt := process.NewProcessRuntime()
+			ctx := t.Context()
+
+			pidFile := filepath.Join(t.TempDir(), "child.pid")
+			spec := orphanSpec(t, tt.mode, pidFile)
+			std := newStd(t, spec.Name)
+
+			handle, err := rt.Start(ctx, spec, std.session)
+			std.session.Commit(err == nil)
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+
+			// Registered first => runs last (LIFO), after the orphan is killed:
+			// otherwise a leaked orphan holding the log pipes would stall the drain.
+			t.Cleanup(func() {
+				sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := handle.Stop(sctx, 0); err != nil {
+					t.Errorf("cleanup Stop: %v", err)
+				}
+			})
+
+			childPID := waitForOrphanPID(t, pidFile)
+			t.Cleanup(func() { killLeakedOrphan(childPID) })
+
+			if !processAlive(childPID) {
+				t.Fatalf("grandchild (pid %d) is not running right after reporting its pid: test would be vacuous", childPID)
+			}
+
+			if tt.stopLeader {
+				if err := handle.Stop(ctx, time.Second); err != nil {
+					t.Fatalf("Stop: %v", err)
+				}
+			} else {
+				leaderGone := waitUntil(10*time.Second, 10*time.Millisecond, func() bool {
+					st, err := handle.Inspect(ctx)
+					return err == nil && !st.Alive
+				})
+				if !leaderGone {
+					t.Fatal("leader did not exit on its own")
+				}
+			}
+
+			if !waitUntil(5*time.Second, 20*time.Millisecond, func() bool { return !processAlive(childPID) }) {
+				t.Fatalf("grandchild (pid %d) outlived its leader: the process tree was not torn down", childPID)
+			}
+
+			// A surviving orphan keeps the write ends of the log pipes open, so a
+			// leak shows up here as well as a stalled drain.
+			select {
+			case <-std.session.Drained:
+			case <-time.After(5 * time.Second):
+				t.Fatal("log session not drained: the process tree still holds the stdout/stderr pipes")
+			}
+		})
+	}
 }
