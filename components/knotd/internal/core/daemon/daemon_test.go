@@ -713,6 +713,153 @@ func TestCreateTask_BeforeStartFails(t *testing.T) {
 	}
 }
 
+func TestCreateTask_DuringShutdownFails(t *testing.T) {
+	e := newEnv(t)
+	e.start(t)
+
+	// Keep Shutdown in progress until the assertion is completed.
+	release := make(chan struct{})
+
+	e.d.wg.Add(1)
+	go func() {
+		defer e.d.wg.Done()
+		<-release
+	}()
+
+	rootDone := e.d.rootCtx.Done()
+
+	shutdownCtx, cancel := context.WithTimeout(
+		context.Background(),
+		posTimeout*2,
+	)
+	defer cancel()
+
+	shutdownResult := make(chan error, 1)
+
+	go func() {
+		shutdownResult <- e.d.Shutdown(shutdownCtx)
+	}()
+
+	// Cancellation happens under d.mu and marks the shutdown
+	// linearization point.
+	select {
+	case <-rootDone:
+	case <-time.After(posTimeout):
+		close(release)
+		t.Fatal("Shutdown did not cancel root context")
+	}
+
+	// Shutdown is still blocked by the test goroutine in d.wg.
+	session, err := e.d.CreateTask()
+
+	if session != nil || !errors.Is(err, ErrDaemonStopping) {
+		close(release)
+		t.Fatalf(
+			"CreateTask during Shutdown = (%v, %v), want (nil, ErrDaemonStopping)",
+			session,
+			err,
+		)
+	}
+
+	close(release)
+
+	select {
+	case err := <-shutdownResult:
+		if err != nil {
+			t.Fatalf("Shutdown() = %v, want nil", err)
+		}
+
+	case <-time.After(posTimeout):
+		t.Fatal("Shutdown did not finish after releasing blocked goroutine")
+	}
+}
+
+func TestCreateTask_RacingWithShutdown(t *testing.T) {
+	e := newEnv(t)
+	e.start(t)
+
+	start := make(chan struct{})
+
+	type createResult struct {
+		session *TaskSession
+		err     error
+	}
+
+	createResultCh := make(chan createResult, 1)
+	shutdownResultCh := make(chan error, 1)
+
+	go func() {
+		<-start
+
+		session, err := e.d.CreateTask()
+		createResultCh <- createResult{
+			session: session,
+			err:     err,
+		}
+	}()
+
+	go func() {
+		<-start
+
+		ctx, cancel := context.WithTimeout(
+			context.Background(),
+			posTimeout,
+		)
+		defer cancel()
+
+		shutdownResultCh <- e.d.Shutdown(ctx)
+	}()
+
+	close(start)
+
+	var result createResult
+
+	select {
+	case result = <-createResultCh:
+	case <-time.After(posTimeout):
+		t.Fatal("CreateTask did not return")
+	}
+
+	// CreateTask has only two valid outcomes:
+	// 1. It acquired d.mu before Shutdown and created a session.
+	// 2. Shutdown acquired d.mu first and rejected creation.
+	switch {
+	case result.err == nil:
+		if result.session == nil {
+			t.Fatal("CreateTask returned nil session without error")
+		}
+
+		// If creation won the race, the session must be closed
+		// so Shutdown can finish.
+		result.session.Close()
+
+	case errors.Is(result.err, ErrDaemonStopping):
+		if result.session != nil {
+			t.Fatalf(
+				"CreateTask returned session with ErrDaemonStopping: %v",
+				result.session,
+			)
+		}
+
+	default:
+		t.Fatalf(
+			"CreateTask returned unexpected result: session=%v, err=%v",
+			result.session,
+			result.err,
+		)
+	}
+
+	select {
+	case err := <-shutdownResultCh:
+		if err != nil {
+			t.Fatalf("Shutdown() = %v, want nil", err)
+		}
+
+	case <-time.After(posTimeout):
+		t.Fatal("Shutdown did not finish after CreateTask race")
+	}
+}
+
 func TestCreateTask_AfterShutdownFails(t *testing.T) {
 	e := newEnv(t)
 	e.start(t)

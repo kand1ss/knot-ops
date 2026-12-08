@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/diff"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
@@ -25,6 +26,8 @@ import (
 var ErrDaemonNotStarted = errors.New("daemon are not started")
 var ErrDaemonStopping = errors.New("daemon is stopping")
 
+const stopAllBudget = time.Second * 5
+
 type ErrSessionNotExists values.TaskID
 
 func (e ErrSessionNotExists) Error() string {
@@ -34,6 +37,10 @@ func (e ErrSessionNotExists) Error() string {
 type Daemon struct {
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
+
+	stopping     bool
+	shutdownDone chan struct{}
+	shutdownErr  error
 
 	wsLock     *lock.WorkspaceLock
 	wsRegistry registry.WorkspaceRegistry
@@ -60,15 +67,16 @@ func NewDaemon(
 	supervisor Supervisor,
 ) *Daemon {
 	return &Daemon{
-		wsLock:     wsLock,
-		rtRegistry: rtRegistry,
-		wsRegistry: wsRegistry,
-		runtime:    runtime,
-		logM:       logM,
-		supervisor: supervisor,
-		ready:      make(chan struct{}),
-		sessions:   make(map[values.TaskID]*TaskSession),
-		logger:     slog.Default().With("component", "daemon"),
+		shutdownDone: make(chan struct{}),
+		wsLock:       wsLock,
+		rtRegistry:   rtRegistry,
+		wsRegistry:   wsRegistry,
+		runtime:      runtime,
+		logM:         logM,
+		supervisor:   supervisor,
+		ready:        make(chan struct{}),
+		sessions:     make(map[values.TaskID]*TaskSession),
+		logger:       slog.Default().With("component", "daemon"),
 	}
 }
 
@@ -82,9 +90,11 @@ func (d *Daemon) Start(ctx context.Context) {
 	}
 
 	d.rootCtx, d.rootCancel = context.WithCancel(ctx)
-	close(d.ready)
+	loopReady := make(chan struct{})
 	d.wg.Go(func() {
 		events := d.supervisor.Events()
+
+		close(loopReady)
 
 		for {
 			select {
@@ -110,6 +120,9 @@ func (d *Daemon) Start(ctx context.Context) {
 			}
 		}
 	})
+	<-loopReady
+	close(d.ready)
+
 	d.mu.Unlock()
 
 	d.supervisor.Run(d.rootCtx)
@@ -160,34 +173,72 @@ func (d *Daemon) handleSupervisorEvent(ev supervisor.Event) {
 	}
 }
 
-// Shutdown cancels the root context and waits for the supervisor loop and all
-// sessions (incl. rollback) to finish, bounded by ctx.
 func (d *Daemon) Shutdown(ctx context.Context) error {
 	d.mu.Lock()
-	cancel := d.rootCancel
-	if cancel == nil { // never started: nothing to stop
+
+	if d.rootCancel == nil {
 		d.mu.Unlock()
 		return nil
 	}
-	// Cancel UNDER the lock: this is the linearization point. Any CreateTask
-	// after this observes rootCtx.Err() != nil, so sessWG.Add can't race Wait.
-	cancel()
+
+	if d.stopping {
+		done := d.shutdownDone
+		d.mu.Unlock()
+
+		select {
+		case <-done:
+			d.mu.Lock()
+			err := d.shutdownErr
+			d.mu.Unlock()
+			return err
+
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	d.stopping = true
+
+	// Linearization point: no new sessions can be created after this.
+	d.rootCancel()
+
+	stopCtx, stopCancel := context.WithTimeout(
+		context.WithoutCancel(d.rootCtx),
+		stopAllBudget,
+	)
+	defer stopCancel()
+
+	done := d.shutdownDone
 	d.mu.Unlock()
 
-	done := make(chan struct{})
 	go func() {
 		d.wg.Wait()
 		d.sessWG.Wait()
+
+		d.mu.Lock()
+		d.shutdownErr = nil
 		close(done)
+		d.mu.Unlock()
 	}()
 
 	select {
 	case <-done:
 		d.logger.Info("daemon was stopped")
-		return nil
+
+		d.mu.Lock()
+		err := d.shutdownErr
+		d.mu.Unlock()
+
+		return err
+
 	case <-ctx.Done():
-		d.logger.Error("shutdown deadline exceeded; goroutines still running")
 		return ctx.Err()
+
+	case <-stopCtx.Done():
+		d.logger.Error(
+			"shutdown deadline exceeded; goroutines still running",
+		)
+		return stopCtx.Err()
 	}
 }
 
@@ -331,7 +382,7 @@ func (d *Daemon) CreateTask() (*TaskSession, error) {
 	if d.rootCtx == nil {
 		return nil, ErrDaemonNotStarted
 	}
-	if d.rootCtx.Err() != nil {
+	if d.stopping || d.rootCtx.Err() != nil {
 		return nil, ErrDaemonStopping
 	}
 
@@ -340,7 +391,7 @@ func (d *Daemon) CreateTask() (*TaskSession, error) {
 
 	d.logger.Info("creating new task session", "session_id", sID.String())
 
-	runner := phase.NewRunner(d.rtRegistry, d.wsLock, d.runtime, d.logM, d.rootCtx)
+	runner := phase.NewRunner(d.rtRegistry, d.wsLock, d.runtime, d.logM, sCtx)
 	session := NewTask(sCtx, sCancel, sID, d.wsRegistry, d.rtRegistry, d.wsLock, runner)
 	stop := context.AfterFunc(sCtx, session.Close)
 
