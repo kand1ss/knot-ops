@@ -148,6 +148,7 @@ func TestBuildCommand_Unix_Configuration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildCommand() error = %v", err)
 	}
+	configureCommand(cmd)
 
 	t.Run("executable", func(t *testing.T) {
 		if cmd.Path != executable {
@@ -270,6 +271,7 @@ func TestBuildCommand_Unix_NilStdio(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildCommand() error = %v", err)
 	}
+	configureCommand(cmd)
 
 	if cmd.Stdout != nil {
 		t.Error("expected nil stdout")
@@ -521,6 +523,7 @@ func TestBuildCommand_Unix_Success(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error building command: %v", err)
 	}
+	configureCommand(cmd)
 
 	expectedArgs := []string{"sh", "-c", "echo hello"}
 	if len(cmd.Args) != len(expectedArgs) {

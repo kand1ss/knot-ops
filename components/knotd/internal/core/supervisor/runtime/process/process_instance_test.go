@@ -3,8 +3,11 @@ package process
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
+
+	shellquote "github.com/kballard/go-shellquote"
 )
 
 func TestInstance_MarkExited_Idempotent(t *testing.T) {
@@ -136,5 +139,52 @@ func TestInstance_Stop_AlreadyExited(t *testing.T) {
 	err := inst.Stop(context.Background(), time.Second)
 	if err != nil {
 		t.Fatalf("Stop() on exited process returned error: %v", err)
+	}
+}
+
+func TestBuildCommand_ArgvParsing(t *testing.T) {
+	tests := []struct {
+		name string
+		cmd  string
+		want []string
+	}{
+		{
+			name: "quoted argument",
+			cmd:  `server "hello world"`,
+			want: []string{"server", "hello world"},
+		},
+		{
+			name: "environment variable is literal",
+			cmd:  `server "$HOME"`,
+			want: []string{"server", "$HOME"},
+		},
+		{
+			name: "tilde is literal",
+			cmd:  `server ~/app`,
+			want: []string{"server", "~/app"},
+		},
+		{
+			name: "shell operators are literal",
+			cmd:  `server a && server b`,
+			want: []string{"server", "a", "&&", "server", "b"},
+		},
+		{
+			name: "redirection is literal",
+			cmd:  `server > output.log`,
+			want: []string{"server", ">", "output.log"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := shellquote.Split(tt.cmd)
+			if err != nil {
+				t.Fatalf("Split() error = %v", err)
+			}
+
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("Split() = %#v, want %#v", got, tt.want)
+			}
+		})
 	}
 }

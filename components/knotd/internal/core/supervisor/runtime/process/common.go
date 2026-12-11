@@ -2,8 +2,15 @@ package process
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"os/exec"
 	"strings"
+	"time"
+
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
+	shellquote "github.com/kballard/go-shellquote"
 )
 
 // mergeEnv overlays overrides on top of base, preserving base's ordering
@@ -69,4 +76,36 @@ func extractExitCode(err error) *int32 {
 	}
 
 	return nil
+}
+
+func buildCommand(
+	service domain.ServiceSpec,
+	std *logs.Stdio,
+) (*exec.Cmd, error) {
+	if strings.TrimSpace(service.Command) == "" {
+		return nil, fmt.Errorf("command cannot be empty or whitespace-only")
+	}
+
+	args, err := shellquote.Split(service.Command)
+	if err != nil {
+		return nil, fmt.Errorf("invalid command line: %w", err)
+	}
+
+	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
+		return nil, fmt.Errorf("command executable cannot be empty")
+	}
+
+	cmd := exec.Command(args[0], args[1:]...)
+
+	cmd.Dir = service.Directory
+	if std != nil {
+		cmd.Stdout = std.Stdout
+		cmd.Stderr = std.Stderr
+	}
+
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Env = mergeEnv(os.Environ(), service.Env)
+	cmd.Stdin = nil
+
+	return cmd, nil
 }

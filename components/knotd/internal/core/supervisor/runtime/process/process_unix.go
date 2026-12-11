@@ -4,60 +4,18 @@ package process
 
 import (
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
-	"strings"
 	"syscall"
-	"time"
-
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
-	shellquote "github.com/kballard/go-shellquote"
 )
 
 type pgroup struct{ pgid int }
 
-// buildCommand prepares an *exec.Cmd to run a service on Unix systems.
-//
-// It parses service.Command via shellquote.Split to execute the binary directly,
-// bypassing `sh -c` to ensure exact PID tracking, eliminate shell-wrapper orphan
-// processes, and prevent shell injection risks.
-//
-// It also sets SysProcAttr.Setpgid = true to isolate the service in its own process
-// group, protecting it from terminal signals (SIGINT/SIGTERM) sent to the parent daemon.
-func buildCommand(service domain.ServiceSpec, std *logs.Stdio) (*exec.Cmd, error) {
-	if strings.TrimSpace(service.Command) == "" {
-		return nil, fmt.Errorf("command cannot be empty or whitespace-only")
+func configureCommand(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid: true,
 	}
-
-	args, err := shellquote.Split(service.Command)
-	if err != nil {
-		return nil, fmt.Errorf("invalid command line: %w", err)
-	}
-
-	if len(args) == 0 {
-		return nil, fmt.Errorf("command line resolved to empty arguments")
-	}
-
-	cmd := exec.Command(args[0], args[1:]...)
-	cmd.Dir = service.Directory
-	if std != nil {
-		cmd.Stdout = std.Stdout
-		cmd.Stderr = std.Stderr
-	}
-	cmd.WaitDelay = 5 * time.Second
-	cmd.Env = mergeEnv(os.Environ(), service.Env)
-
-	// New process group: isolates the child from the daemon's own
-	// terminal signal delivery (SIGINT/SIGTERM to the daemon's foreground
-	// group must not reach services it manages — Stop() is the only
-	// sanctioned termination path).
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stdin = nil
-
-	return cmd, nil
 }
 
 func attachToContainer(cmd *exec.Cmd) (processContainer, error) {

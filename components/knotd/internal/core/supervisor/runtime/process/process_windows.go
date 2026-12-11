@@ -7,51 +7,17 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain"
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 )
 
-// buildCommand prepares an exec.Cmd configured to run a service command on Windows.
-//
-// It sets SysProcAttr.CmdLine to `cmd.exe /S /C "<command>"` and clears cmd.Args to
-// bypass Go's default CommandLineToArgvW escaping, preventing quote-parsing errors
-// in cmd.exe.
-//
-// It also includes windows.CREATE_SUSPENDED in CreationFlags to pause execution
-// immediately after creation. This guarantees that attachToContainer can assign
-// the process to a Job Object before any child processes can be spawned, closing
-// the process-leak race condition.
-func buildCommand(service domain.ServiceSpec, std *logs.Stdio) (*exec.Cmd, error) {
-	if strings.TrimSpace(service.Command) == "" {
-		return nil, fmt.Errorf("command cannot be empty or whitespace-only")
-	}
-
-	cmd := exec.Command("cmd.exe")
-	cmd.Dir = service.Directory
-	if std != nil {
-		cmd.Stdout = std.Stdout
-		cmd.Stderr = std.Stderr
-	}
-	cmd.WaitDelay = 5 * time.Second
-	cmd.Env = mergeEnv(os.Environ(), service.Env)
-
+func configureCommand(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CmdLine:       `cmd.exe /S /C "` + service.Command + `"`,
 		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP | windows.CREATE_SUSPENDED,
 	}
-
-	cmd.Args = nil
-	cmd.Stdin = nil
-
-	return cmd, nil
 }
 
 // windowsJob wraps the Job Object a service's process tree is assigned to.

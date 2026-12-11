@@ -277,7 +277,7 @@ func (r *Runtime) Start(ctx context.Context, service domain.ServiceSpec, std *lo
 	if err != nil {
 		return nil, fmt.Errorf("process runtime: failed to build command for service %q: %w", service.Name, err)
 	}
-
+	configureCommand(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("process runtime: failed to start service %q: %w", service.Name, err)
 	}
