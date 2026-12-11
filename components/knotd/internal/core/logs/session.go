@@ -65,6 +65,7 @@ func (s *Session) Commit(started bool) {
 		if !started {
 			s.closeReaders()
 			close(s.drained)
+			s.cancel()
 			return
 		}
 
@@ -96,6 +97,7 @@ func (s *Session) Commit(started bool) {
 		go func() {
 			wg.Wait()
 			close(s.drained)
+			s.cancel()
 		}()
 	})
 }

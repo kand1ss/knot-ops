@@ -539,6 +539,88 @@ func TestSessionCommit_NotStarted(t *testing.T) {
 	}
 }
 
+func TestSession_CommitCancelsContextAfterDrain(t *testing.T) {
+	tests := []struct {
+		name    string
+		started bool
+	}{
+		{
+			name:    "started",
+			started: true,
+		},
+		{
+			name:    "not started",
+			started: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := context.Background()
+			ctx, cancel := context.WithCancel(parent)
+
+			outR, outW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			errR, errW, err := os.Pipe()
+			if err != nil {
+				_ = outR.Close()
+				_ = outW.Close()
+				t.Fatal(err)
+			}
+
+			s := &Session{
+				ctx:    ctx,
+				cancel: cancel,
+
+				outR: outR,
+				outW: outW,
+				errR: errR,
+				errW: errW,
+
+				drained: make(chan struct{}),
+			}
+			s.Drained = s.drained
+
+			t.Cleanup(func() {
+				s.ForceClose()
+			})
+
+			// Context must remain active before Commit.
+			select {
+			case <-ctx.Done():
+				t.Fatal("session context canceled before Commit")
+			default:
+			}
+
+			s.Commit(tt.started)
+
+			// Commit must eventually finish draining.
+			select {
+			case <-s.Drained:
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for log drain")
+			}
+
+			// Session context must be canceled after draining.
+			select {
+			case <-ctx.Done():
+			default:
+				t.Fatal("session context is not canceled after drain")
+			}
+
+			// Canceling the child context must not cancel its parent.
+			select {
+			case <-parent.Done():
+				t.Fatal("parent context unexpectedly canceled")
+			default:
+			}
+		})
+	}
+}
+
 func TestSessionCommit_Idempotent(t *testing.T) {
 	t.Parallel()
 
