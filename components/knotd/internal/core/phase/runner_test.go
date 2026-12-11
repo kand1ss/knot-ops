@@ -56,15 +56,25 @@ type fakeHandle struct {
 	stopErr           error
 	stops             atomic.Int32
 	inspectErr        error
+	drainLogsErr      error
 	mu                sync.Mutex
 	dead              bool
 }
 
 func (h *fakeHandle) ID() string { return "pid-" + string(h.name) }
-func (h *fakeHandle) Stop(context.Context, time.Duration) error {
+func (h *fakeHandle) Stop(
+	ctx context.Context,
+	grace time.Duration,
+) error {
 	h.stops.Add(1)
 	h.j.add("stop:" + string(h.name))
-	return h.stopErr
+
+	if h.stopErr != nil {
+		return h.stopErr
+	}
+
+	h.markDead()
+	return nil
 }
 
 func (h *fakeHandle) Inspect(ctx context.Context) (runtime.Status, error) {
@@ -87,6 +97,11 @@ func (h *fakeHandle) Inspect(ctx context.Context) (runtime.Status, error) {
 	return runtime.Status{Alive: true}, nil
 }
 
+func (h *fakeHandle) DrainLogs() error {
+	h.j.add("drain:" + string(h.name))
+	return h.drainLogsErr
+}
+
 func (h *fakeHandle) markDead() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -95,17 +110,21 @@ func (h *fakeHandle) markDead() {
 
 type fakeRegistry struct {
 	registry.RuntimeRegistry
+
 	mu          sync.Mutex
 	items       map[values.ServiceName]registry.ServiceHandle
 	registerErr map[values.ServiceName]error
 	removeErr   map[values.ServiceName]error
+
+	j *journal
 }
 
-func newFakeRegistry() *fakeRegistry {
+func newFakeRegistry(j *journal) *fakeRegistry {
 	return &fakeRegistry{
 		items:       map[values.ServiceName]registry.ServiceHandle{},
 		registerErr: map[values.ServiceName]error{},
 		removeErr:   map[values.ServiceName]error{},
+		j:           j,
 	}
 }
 
@@ -143,9 +162,13 @@ func (r *fakeRegistry) Register(h registry.ServiceHandle) error {
 func (r *fakeRegistry) Remove(h registry.ServiceHandle) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	r.j.add("remove:" + string(h.Service))
+
 	if err := r.removeErr[h.Service]; err != nil {
 		return err
 	}
+
 	delete(r.items, h.Service)
 	return nil
 }
@@ -204,7 +227,7 @@ type harness struct {
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	j := &journal{}
-	reg := newFakeRegistry()
+	reg := newFakeRegistry(j)
 	log := newLogManager(t)
 	rt := &fakeRuntime{j: j, started: map[values.ServiceName]*fakeHandle{}, failStart: map[values.ServiceName]error{}}
 	lock := lock.NewWorkspaceLock()
@@ -556,6 +579,86 @@ func TestExecute_DeadRegisteredServiceIsRestarted(t *testing.T) {
 
 	if s := lastDone(t, evs); s.Started != 1 || s.Skipped != 0 || s.Failed != 0 {
 		t.Fatalf("stats = %+v", s)
+	}
+}
+
+func TestExecute_DeadRegisteredServiceIsRestartedAfterStop(t *testing.T) {
+	h := newHarness(t)
+	handles := h.seed("api")
+
+	oldHandle, ok := h.reg.Get(h.wsID, "api")
+	if !ok {
+		t.Fatal("expected seeded registry entry")
+	}
+
+	handles["api"].markDead()
+
+	evs := h.execute([]Phase{
+		startPhase(nil, []values.ServiceName{"api"}),
+	})
+
+	newHandle, ok := h.reg.Get(h.wsID, "api")
+	if !ok {
+		t.Fatal("restarted service was not registered")
+	}
+
+	if newHandle == oldHandle {
+		t.Fatal("stale registry handle was retained")
+	}
+
+	if _, ok := terminalOf(evs, "api").(task.RunningEvent); !ok {
+		t.Fatalf("expected RunningEvent, got %T", terminalOf(evs, "api"))
+	}
+
+	if h.j.first("start:") == -1 {
+		t.Fatal("service was not started")
+	}
+
+	if s := lastDone(t, evs); s.Started != 1 {
+		t.Fatalf("Started = %d, want 1", s.Started)
+	}
+	if s := lastDone(t, evs); s.Skipped != 0 {
+		t.Fatalf("Skipped = %d, want 0", s.Skipped)
+	}
+	if s := lastDone(t, evs); s.Failed != 0 {
+		t.Fatalf("Failed = %d, want 0", s.Failed)
+	}
+}
+
+func TestExecute_DeadRegisteredServiceRemovalPrecedesRestart(t *testing.T) {
+	h := newHarness(t)
+	handles := h.seed("api")
+
+	handles["api"].markDead()
+
+	evs := h.execute([]Phase{
+		startPhase(nil, []values.ServiceName{"api"}),
+	})
+
+	removeIndex := h.j.first("remove:")
+	startIndex := h.j.first("start:")
+
+	if removeIndex == -1 {
+		t.Fatal("registry removal was not recorded")
+	}
+
+	if startIndex == -1 {
+		t.Fatal("Runtime.Start was not called")
+	}
+
+	if removeIndex >= startIndex {
+		t.Fatalf(
+			"invalid operation order: remove index = %d, start index = %d",
+			removeIndex,
+			startIndex,
+		)
+	}
+
+	if _, ok := terminalOf(evs, "api").(task.RunningEvent); !ok {
+		t.Fatalf(
+			"terminal = %T, want RunningEvent",
+			terminalOf(evs, "api"),
+		)
 	}
 }
 

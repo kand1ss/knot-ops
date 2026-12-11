@@ -62,6 +62,9 @@ func (h *fakeHandle) Inspect(ctx context.Context) (runtime.Status, error) {
 		Alive: true,
 	}, nil
 }
+func (h *fakeHandle) DrainLogs() error {
+	return nil
+}
 
 type fakeWsRegistry struct {
 	registry.WorkspaceRegistry

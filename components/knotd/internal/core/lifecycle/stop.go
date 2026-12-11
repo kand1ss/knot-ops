@@ -50,8 +50,11 @@ func StopAndDeregister(
 	if err := h.Handle.Stop(ctx, grace); err != nil {
 		return &StopError{Handle: h, Err: err}
 	}
+
 	if err := reg.Remove(h); err != nil && !errors.Is(err, registry.ErrHandleNotMatch) {
 		return &DeregisterError{Handle: h, Err: err}
 	}
+
+	_ = h.Handle.DrainLogs()
 	return nil
 }

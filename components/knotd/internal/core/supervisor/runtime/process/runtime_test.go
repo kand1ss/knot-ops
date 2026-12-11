@@ -1102,6 +1102,172 @@ func TestProcessRuntime_Stop_ImmediateForceKill(t *testing.T) {
 	}
 }
 
+func TestProcessRuntime_Stop_LogDrainTimeoutDoesNotFail(t *testing.T) {
+	t.Parallel()
+
+	rt := process.NewProcessRuntime()
+
+	readyFile := filepath.Join(t.TempDir(), "ready")
+	spec := helperSpecWithReady("MODE_WRITE_AND_EXIT", readyFile)
+
+	sink := newBlockingSink()
+
+	manager, err := logs.NewManager(sink)
+	if err != nil {
+		t.Fatalf("failed to create log manager: %v", err)
+	}
+
+	session, err := manager.Open(
+		t.Context(),
+		values.NewWorkspaceId(),
+		spec.Name,
+	)
+	if err != nil {
+		t.Fatalf("failed to open log session: %v", err)
+	}
+
+	handle, err := rt.Start(t.Context(), spec, session)
+	session.Commit(err == nil)
+
+	if err != nil {
+		t.Fatalf("failed to start process: %v", err)
+	}
+
+	t.Cleanup(func() {
+		session.ForceClose()
+	})
+
+	waitForHelperReady(t, readyFile)
+
+	select {
+	case <-sink.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sink.Publish was never called")
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		8*time.Second,
+	)
+	defer cancel()
+
+	start := time.Now()
+
+	if err := handle.Stop(ctx, 0); err != nil {
+		t.Fatalf("Stop() returned log drain error: %v", err)
+	}
+
+	if elapsed := time.Since(start); elapsed >= 7*time.Second {
+		t.Fatalf("Stop() waited unexpectedly long: %v", elapsed)
+	}
+
+	status, err := handle.Inspect(ctx)
+	if err != nil {
+		t.Fatalf("Inspect() error: %v", err)
+	}
+
+	if status.Alive {
+		t.Fatal("expected process to be terminated")
+	}
+
+	// DrainLogs remains responsible for reporting drain failures.
+	if err := handle.DrainLogs(); err == nil {
+		t.Fatal("expected DrainLogs() to report timeout")
+	}
+
+	select {
+	case <-session.Drained:
+	case <-time.After(time.Second):
+		t.Fatal("session was not drained after ForceClose")
+	}
+}
+
+func TestProcessRuntime_Stop_AfterNaturalExitWithDrainTimeout(t *testing.T) {
+	t.Parallel()
+
+	rt := process.NewProcessRuntime()
+
+	readyFile := filepath.Join(t.TempDir(), "ready")
+	spec := helperSpecWithReady("MODE_WRITE_AND_EXIT", readyFile)
+
+	sink := newBlockingSink()
+
+	manager, err := logs.NewManager(sink)
+	if err != nil {
+		t.Fatalf("failed to create log manager: %v", err)
+	}
+
+	session, err := manager.Open(
+		t.Context(),
+		values.NewWorkspaceId(),
+		spec.Name,
+	)
+	if err != nil {
+		t.Fatalf("failed to open log session: %v", err)
+	}
+
+	handle, err := rt.Start(t.Context(), spec, session)
+	session.Commit(err == nil)
+
+	if err != nil {
+		t.Fatalf("failed to start process: %v", err)
+	}
+
+	t.Cleanup(func() {
+		session.ForceClose()
+	})
+
+	waitForHelperReady(t, readyFile)
+
+	select {
+	case <-sink.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sink.Publish was never called")
+	}
+
+	exited := waitUntil(
+		2*time.Second,
+		5*time.Millisecond,
+		func() bool {
+			status, err := handle.Inspect(t.Context())
+			return err == nil && !status.Alive
+		},
+	)
+
+	if !exited {
+		t.Fatal("process did not exit naturally")
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		8*time.Second,
+	)
+	defer cancel()
+
+	if err := handle.Stop(ctx, time.Second); err != nil {
+		t.Fatalf("Stop() after natural exit returned error: %v", err)
+	}
+
+	status, err := handle.Inspect(ctx)
+	if err != nil {
+		t.Fatalf("Inspect() error: %v", err)
+	}
+
+	if status.Alive {
+		t.Fatal("expected process to remain exited")
+	}
+
+	if err := handle.DrainLogs(); err == nil {
+		t.Fatal("expected DrainLogs() to report timeout")
+	}
+
+	select {
+	case <-session.Drained:
+	case <-time.After(time.Second):
+		t.Fatal("session was not drained")
+	}
+}
+
 func TestProcessRuntime_Start_NilLogSession(t *testing.T) {
 	t.Parallel()
 

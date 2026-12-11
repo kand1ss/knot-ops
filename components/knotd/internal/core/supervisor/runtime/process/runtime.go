@@ -142,7 +142,7 @@ func (i *instance) Stop(
 	grace time.Duration,
 ) error {
 	if exited, _ := i.snapshot(); exited {
-		return i.DrainLogs()
+		return nil
 	}
 
 	if err := i.acquireStop(ctx); err != nil {
@@ -152,7 +152,7 @@ func (i *instance) Stop(
 
 	// Another Stop may have completed while we were waiting.
 	if exited, _ := i.snapshot(); exited {
-		return i.DrainLogs()
+		return nil
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -174,7 +174,7 @@ func (i *instance) Stop(
 
 		select {
 		case <-i.done:
-			return i.DrainLogs()
+			return nil
 
 		case <-gctx.Done():
 			if err := ctx.Err(); err != nil {
@@ -199,7 +199,7 @@ func (i *instance) Stop(
 
 	select {
 	case <-i.done:
-		return i.DrainLogs()
+		return nil
 
 	case <-fctx.Done():
 		if err := ctx.Err(); err != nil {
