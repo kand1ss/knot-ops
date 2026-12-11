@@ -164,24 +164,84 @@ func failedEvent(taskID values.TaskID, u PhaseUnit, err error, ctxMsg, solution 
 	}})
 }
 
-func (r *Runner) startUnit(ctx context.Context, taskID values.TaskID, wsID values.WorkspaceID, u PhaseUnit, em emitter, st *Stats) bool {
-	if _, exists := r.rtRegistry.Get(wsID, u.service); exists {
-		st.skipped.Add(1)
-		em.emit(svcEvent(taskID, u, task.SkippedEvent{Message: "already running"}))
-		return true
+func (r *Runner) startUnit(
+	ctx context.Context,
+	taskID values.TaskID,
+	wsID values.WorkspaceID,
+	u PhaseUnit,
+	em emitter,
+	st *Stats,
+) bool {
+	for {
+		existing, exists := r.rtRegistry.Get(wsID, u.service)
+		if !exists {
+			break
+		}
+
+		status, err := existing.Handle.Inspect(ctx)
+		if err != nil {
+			st.failed.Add(1)
+			em.emit(startFailedEvent(
+				taskID,
+				u,
+				fmt.Errorf("inspect existing service: %w", err),
+			))
+			return false
+		}
+
+		if status.Alive {
+			st.skipped.Add(1)
+			em.emit(svcEvent(
+				taskID,
+				u,
+				task.SkippedEvent{Message: "already running"},
+			))
+			return true
+		}
+
+		// Remove only if the registry still contains the handle we inspected.
+		if err := r.rtRegistry.Remove(existing); err != nil {
+			if errors.Is(err, registry.ErrHandleNotMatch) {
+				// The handle was replaced while we were inspecting it.
+				// Re-evaluate the current registry entry.
+				continue
+			}
+
+			st.failed.Add(1)
+			em.emit(startFailedEvent(
+				taskID,
+				u,
+				fmt.Errorf("remove exited service: %w", err),
+			))
+			return false
+		}
+
+		break
 	}
-	em.emit(svcEvent(taskID, u, task.StartingEvent{Message: "starting"}))
+
+	em.emit(svcEvent(
+		taskID,
+		u,
+		task.StartingEvent{Message: "starting"},
+	))
 
 	sh, err := r.starter.Start(ctx, wsID, u.spec)
-	if err == nil {
-		st.started.Add(1)
-		em.emit(svcEvent(taskID, u, task.RunningEvent{Message: fmt.Sprintf("pid: %s", sh.Handle.ID())}))
-		return true
+	if err != nil {
+		st.failed.Add(1)
+		em.emit(startFailedEvent(taskID, u, err))
+		return false
 	}
 
-	st.failed.Add(1)
-	em.emit(startFailedEvent(taskID, u, err))
-	return false
+	st.started.Add(1)
+	em.emit(svcEvent(
+		taskID,
+		u,
+		task.RunningEvent{
+			Message: fmt.Sprintf("pid: %s", sh.Handle.ID()),
+		},
+	))
+
+	return true
 }
 
 func startFailedEvent(taskID values.TaskID, u PhaseUnit, err error) task.ServiceEvent {

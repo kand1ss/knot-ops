@@ -55,6 +55,9 @@ type fakeHandle struct {
 	j                 *journal
 	stopErr           error
 	stops             atomic.Int32
+	inspectErr        error
+	mu                sync.Mutex
+	dead              bool
 }
 
 func (h *fakeHandle) ID() string { return "pid-" + string(h.name) }
@@ -62,6 +65,32 @@ func (h *fakeHandle) Stop(context.Context, time.Duration) error {
 	h.stops.Add(1)
 	h.j.add("stop:" + string(h.name))
 	return h.stopErr
+}
+
+func (h *fakeHandle) Inspect(ctx context.Context) (runtime.Status, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.j.add("inspect:" + string(h.name))
+	if h.inspectErr != nil {
+		return runtime.Status{}, h.inspectErr
+	}
+
+	if h.dead {
+		code := int32(1)
+		return runtime.Status{
+			Alive:    false,
+			ExitCode: &code,
+		}, nil
+	}
+
+	return runtime.Status{Alive: true}, nil
+}
+
+func (h *fakeHandle) markDead() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.dead = true
 }
 
 type fakeRegistry struct {
@@ -503,6 +532,96 @@ func TestExecute_AlreadyRunningIsSkipped(t *testing.T) {
 		t.Fatalf("terminal = %T, want SkippedEvent", terminalOf(evs, "api"))
 	}
 	if s := lastDone(t, evs); s.Skipped != 1 || s.Failed != 0 {
+		t.Fatalf("stats = %+v", s)
+	}
+}
+
+func TestExecute_DeadRegisteredServiceIsRestarted(t *testing.T) {
+	h := newHarness(t)
+	handles := h.seed("api")
+	handles["api"].markDead()
+
+	evs := h.execute([]Phase{
+		startPhase(nil, []values.ServiceName{"api"}),
+	})
+
+	terminal := terminalOf(evs, "api")
+	if _, ok := terminal.(task.RunningEvent); !ok {
+		t.Fatalf("terminal = %T, want RunningEvent", terminal)
+	}
+
+	if got := h.j.first("start:"); got == -1 {
+		t.Fatal("Runtime.Start was not called for dead registered service")
+	}
+
+	if s := lastDone(t, evs); s.Started != 1 || s.Skipped != 0 || s.Failed != 0 {
+		t.Fatalf("stats = %+v", s)
+	}
+}
+
+func TestExecute_InspectErrorFailsWithoutRestart(t *testing.T) {
+	h := newHarness(t)
+	handles := h.seed("api")
+
+	handles["api"].inspectErr = errors.New("inspect failed")
+
+	evs := h.execute([]Phase{
+		startPhase(nil, []values.ServiceName{"api"}),
+	})
+
+	if got := h.j.first("start:"); got != -1 {
+		t.Fatal("Runtime.Start must not be called when Inspect fails")
+	}
+
+	if got := h.j.first("remove:"); got != -1 {
+		t.Fatal("registered handle must not be removed when Inspect fails")
+	}
+
+	if s := lastDone(t, evs); s.Started != 0 || s.Skipped != 0 || s.Failed != 1 {
+		t.Fatalf("stats = %+v", s)
+	}
+}
+
+func TestExecute_RemoveDeadHandleErrorFails(t *testing.T) {
+	h := newHarness(t)
+	handles := h.seed("api")
+	handles["api"].markDead()
+
+	h.reg.removeErr["api"] = errors.New("registry unavailable")
+
+	evs := h.execute([]Phase{
+		startPhase(nil, []values.ServiceName{"api"}),
+	})
+
+	if got := h.j.first("start:"); got != -1 {
+		t.Fatal("Runtime.Start must not be called when Remove fails")
+	}
+
+	if s := lastDone(t, evs); s.Started != 0 || s.Skipped != 0 || s.Failed != 1 {
+		t.Fatalf("stats = %+v", s)
+	}
+}
+
+func TestExecute_DeadRegisteredServiceRestartFails(t *testing.T) {
+	h := newHarness(t)
+	handles := h.seed("api")
+	handles["api"].markDead()
+
+	h.rt.failStart["api"] = errors.New("start failed")
+
+	evs := h.execute([]Phase{
+		startPhase(nil, []values.ServiceName{"api"}),
+	})
+
+	if got := h.j.first("start:"); got == -1 {
+		t.Fatal("Runtime.Start was not called")
+	}
+
+	if _, ok := terminalOf(evs, "api").(task.FailedEvent); !ok {
+		t.Fatalf("terminal = %T, want FailedEvent", terminalOf(evs, "api"))
+	}
+
+	if s := lastDone(t, evs); s.Started != 0 || s.Skipped != 0 || s.Failed != 1 {
 		t.Fatalf("stats = %+v", s)
 	}
 }

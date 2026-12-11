@@ -55,6 +55,13 @@ func (h *fakeHandle) Stop(context.Context, time.Duration) error {
 	h.j.add("stop:" + string(h.name))
 	return nil
 }
+func (h *fakeHandle) Inspect(ctx context.Context) (runtime.Status, error) {
+	h.j.add("inspect:" + string(h.name))
+
+	return runtime.Status{
+		Alive: true,
+	}, nil
+}
 
 type fakeWsRegistry struct {
 	registry.WorkspaceRegistry
