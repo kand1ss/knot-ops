@@ -222,40 +222,42 @@ func assertLogRecords(
 
 	received := make(map[logs.Stream][]string)
 
-	for {
-		select {
-		case rec := <-sink.Records():
-			if rec == nil {
-				t.Fatal("received nil log record")
-			}
+	// Read only records currently buffered in the sink.
+	count := sink.Len()
 
-			received[rec.Stream] = append(
-				received[rec.Stream],
-				string(bytes.TrimSpace(rec.Line)),
+	for range count {
+		rec, err := sink.Read(t.Context())
+		if err != nil {
+			t.Fatalf("failed to read log record: %v", err)
+		}
+
+		if rec == nil {
+			t.Fatal("received nil log record")
+		}
+
+		received[rec.Stream] = append(
+			received[rec.Stream],
+			string(bytes.TrimSpace(rec.Line)),
+		)
+	}
+
+	for stream, expectedLine := range expected {
+		found := false
+
+		for _, actual := range received[stream] {
+			if actual == expectedLine {
+				found = true
+				break
+			}
+		}
+
+		if !found {
+			t.Errorf(
+				"missing expected log record for stream %v: %q; received: %q",
+				stream,
+				expectedLine,
+				received[stream],
 			)
-
-		default:
-			for stream, expectedLine := range expected {
-				found := false
-
-				for _, actual := range received[stream] {
-					if actual == expectedLine {
-						found = true
-						break
-					}
-				}
-
-				if !found {
-					t.Errorf(
-						"missing expected log record for stream %v: %q; received: %q",
-						stream,
-						expectedLine,
-						received[stream],
-					)
-				}
-			}
-
-			return
 		}
 	}
 }
@@ -267,6 +269,9 @@ func waitForLogRecords(
 ) {
 	t.Helper()
 
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
 	remaining := make(map[logs.Stream]string, len(expected))
 	received := make(map[logs.Stream][]string)
 
@@ -274,35 +279,26 @@ func waitForLogRecords(
 		remaining[stream] = line
 	}
 
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
-
 	for len(remaining) > 0 {
-		select {
-		case rec := <-sink.Records():
-			if rec == nil {
-				t.Fatal("received nil log record")
-			}
-
-			line := string(bytes.TrimSpace(rec.Line))
-			received[rec.Stream] = append(received[rec.Stream], line)
-
-			if want, ok := remaining[rec.Stream]; ok && line == want {
-				delete(remaining, rec.Stream)
-			}
-
-		case <-timer.C:
+		rec, err := sink.Read(ctx)
+		if err != nil {
 			t.Fatalf(
-				"timed out waiting for log records; missing: %v; received: %v",
+				"failed waiting for log records: %v; missing: %v; received: %v",
+				err,
 				remaining,
 				received,
 			)
+		}
 
-		case <-t.Context().Done():
-			t.Fatalf(
-				"test context canceled while waiting for logs: %v",
-				t.Context().Err(),
-			)
+		if rec == nil {
+			t.Fatal("received nil log record")
+		}
+
+		line := string(bytes.TrimSpace(rec.Line))
+		received[rec.Stream] = append(received[rec.Stream], line)
+
+		if want, ok := remaining[rec.Stream]; ok && line == want {
+			delete(remaining, rec.Stream)
 		}
 	}
 }

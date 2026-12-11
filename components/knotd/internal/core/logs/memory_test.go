@@ -16,18 +16,9 @@ func TestNewMemorySink_InvalidCapacity(t *testing.T) {
 		name     string
 		capacity int
 	}{
-		{
-			name:     "zero",
-			capacity: 0,
-		},
-		{
-			name:     "negative",
-			capacity: -1,
-		},
-		{
-			name:     "large negative",
-			capacity: -100,
-		},
+		{name: "zero", capacity: 0},
+		{name: "negative", capacity: -1},
+		{name: "large negative", capacity: -100},
 	}
 
 	for _, tt := range tests {
@@ -61,12 +52,12 @@ func TestNewMemorySink_ValidCapacity(t *testing.T) {
 		t.Fatal("expected non-nil sink")
 	}
 
-	if cap(sink.records) != capacity {
-		t.Fatalf("channel capacity = %d, want %d", cap(sink.records), capacity)
+	if got := sink.Len(); got != 0 {
+		t.Fatalf("initial buffer length = %d, want 0", got)
 	}
 
-	if len(sink.records) != 0 {
-		t.Fatalf("initial channel length = %d, want 0", len(sink.records))
+	if got := sink.Dropped(); got != 0 {
+		t.Fatalf("initial dropped count = %d, want 0", got)
 	}
 }
 
@@ -86,21 +77,19 @@ func TestMemorySinkPublish_ValidRecord(t *testing.T) {
 	t.Parallel()
 
 	sink := newTestMemorySink(t)
-
 	record := newTestLogRecord()
 
 	if err := sink.Publish(t.Context(), record); err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
 
-	select {
-	case got := <-sink.Records():
-		if got != record {
-			t.Fatal("published record pointer differs from original")
-		}
+	got, err := sink.Read(t.Context())
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
 
-	default:
-		t.Fatal("expected published record")
+	if got != record {
+		t.Fatal("published record pointer differs from original")
 	}
 }
 
@@ -112,16 +101,14 @@ func TestMemorySinkPublish_CanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	record := newTestLogRecord()
-
-	err := sink.Publish(ctx, record)
+	err := sink.Publish(ctx, newTestLogRecord())
 
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Publish error = %v, want %v", err, context.Canceled)
 	}
 
-	if len(sink.Records()) != 0 {
-		t.Fatal("record was published despite canceled context")
+	if got := sink.Len(); got != 0 {
+		t.Fatalf("buffer length = %d, want 0", got)
 	}
 }
 
@@ -141,50 +128,136 @@ func TestMemorySinkPublish_DeadlineExceeded(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Publish error = %v, want %v", err, context.DeadlineExceeded)
 	}
+
+	if got := sink.Len(); got != 0 {
+		t.Fatalf("buffer length = %d, want 0", got)
+	}
 }
 
-func TestMemorySinkPublish_BlocksWhenBufferIsFull(t *testing.T) {
+func TestMemorySinkPublish_DropsOldestWhenBufferIsFull(t *testing.T) {
 	t.Parallel()
 
-	sink := newTestMemorySinkWithCapacity(t, 1)
+	sink := newTestMemorySinkWithCapacity(t, 2)
 
 	first := newTestLogRecord()
 	second := newTestLogRecord()
+	third := newTestLogRecord()
 
-	if err := sink.Publish(t.Context(), first); err != nil {
-		t.Fatalf("Publish first: %v", err)
+	for _, rec := range []*LogRecord{first, second, third} {
+		if err := sink.Publish(t.Context(), rec); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
 	}
 
-	result := make(chan error, 1)
-
-	go func() {
-		result <- sink.Publish(t.Context(), second)
-	}()
-
-	// The second publish must remain blocked while the buffer is full.
-	select {
-	case err := <-result:
-		t.Fatalf("Publish returned unexpectedly: %v", err)
-
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	if got := <-sink.Records(); got != first {
-		t.Fatal("received unexpected first record")
-	}
-
-	select {
-	case err := <-result:
+	for _, want := range []*LogRecord{second, third} {
+		got, err := sink.Read(t.Context())
 		if err != nil {
-			t.Fatalf("Publish second: %v", err)
+			t.Fatalf("Read: %v", err)
 		}
 
-	case <-time.After(time.Second):
-		t.Fatal("Publish did not unblock after reading from buffer")
+		if got != want {
+			t.Fatalf("Read() = %p, want %p", got, want)
+		}
 	}
 
-	if got := <-sink.Records(); got != second {
-		t.Fatal("received unexpected second record")
+	if got := sink.Dropped(); got != 1 {
+		t.Fatalf("Dropped() = %d, want 1", got)
+	}
+
+	if got := sink.Len(); got != 0 {
+		t.Fatalf("buffer length = %d, want 0", got)
+	}
+}
+
+func TestMemorySinkPublish_NeverBlocksWithoutConsumer(t *testing.T) {
+	t.Parallel()
+
+	const (
+		capacity  = 4
+		publishes = 10_000
+	)
+
+	sink := newTestMemorySinkWithCapacity(t, capacity)
+	done := make(chan error, 1)
+
+	go func() {
+		for range publishes {
+			if err := sink.Publish(t.Context(), newTestLogRecord()); err != nil {
+				done <- err
+				return
+			}
+		}
+
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+
+	case <-time.After(2 * time.Second):
+		t.Fatal("Publish blocked without a consumer")
+	}
+
+	if got := sink.Dropped(); got != publishes-capacity {
+		t.Fatalf("Dropped() = %d, want %d", got, publishes-capacity)
+	}
+
+	if got := sink.Len(); got != capacity {
+		t.Fatalf("buffer length = %d, want %d", got, capacity)
+	}
+}
+
+func TestMemorySinkPublish_ConcurrentPublishTracksDropped(t *testing.T) {
+	t.Parallel()
+
+	const (
+		capacity    = 16
+		publishers  = 8
+		perProducer = 100
+		total       = publishers * perProducer
+	)
+
+	sink := newTestMemorySinkWithCapacity(t, capacity)
+
+	var wg sync.WaitGroup
+
+	for range publishers {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			for range perProducer {
+				if err := sink.Publish(t.Context(), newTestLogRecord()); err != nil {
+					t.Errorf("Publish: %v", err)
+					return
+				}
+			}
+		}()
+	}
+
+	done := make(chan struct{})
+
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent Publish blocked without a consumer")
+	}
+
+	if got := sink.Dropped(); got != total-capacity {
+		t.Fatalf("Dropped() = %d, want %d", got, total-capacity)
+	}
+
+	if got := sink.Len(); got != capacity {
+		t.Fatalf("buffer length = %d, want %d", got, capacity)
 	}
 }
 
@@ -200,116 +273,143 @@ func TestMemorySinkPublish_FullBufferAndCanceledContext(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
-
-	result := make(chan error, 1)
-
-	go func() {
-		result <- sink.Publish(ctx, newTestLogRecord())
-	}()
-
-	// Give the goroutine an opportunity to reach the blocked send.
-	time.Sleep(25 * time.Millisecond)
 	cancel()
 
-	select {
-	case err := <-result:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Publish error = %v, want %v", err, context.Canceled)
-		}
+	err := sink.Publish(ctx, newTestLogRecord())
 
-	case <-time.After(time.Second):
-		t.Fatal("Publish did not unblock after context cancellation")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Publish error = %v, want %v", err, context.Canceled)
 	}
 
-	if len(sink.Records()) != 1 {
-		t.Fatal("unexpected record was published")
+	if got := sink.Len(); got != 1 {
+		t.Fatalf("buffer length = %d, want 1", got)
+	}
+
+	if got := sink.Dropped(); got != 0 {
+		t.Fatalf("Dropped() = %d, want 0", got)
+	}
+
+	got, err := sink.Read(t.Context())
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+
+	if got != first {
+		t.Fatal("existing record was unexpectedly replaced")
 	}
 }
 
-func TestMemorySinkPublish_ConcurrentPublish(t *testing.T) {
+func TestMemorySinkRead_BlocksUntilRecordAvailable(t *testing.T) {
+	t.Parallel()
+
+	sink := newTestMemorySink(t)
+	record := newTestLogRecord()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	done := make(chan struct {
+		record *LogRecord
+		err    error
+	}, 1)
+
+	go func() {
+		got, err := sink.Read(ctx)
+		done <- struct {
+			record *LogRecord
+			err    error
+		}{record: got, err: err}
+	}()
+
+	if err := sink.Publish(t.Context(), record); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	select {
+	case result := <-done:
+		if result.err != nil {
+			t.Fatalf("Read: %v", result.err)
+		}
+
+		if result.record != record {
+			t.Fatal("Read returned a different record")
+		}
+
+	case <-ctx.Done():
+		t.Fatal("Read did not unblock after Publish")
+	}
+}
+
+func TestMemorySinkRead_CanceledContext(t *testing.T) {
+	t.Parallel()
+
+	sink := newTestMemorySink(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	record, err := sink.Read(ctx)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Read error = %v, want %v", err, context.Canceled)
+	}
+
+	if record != nil {
+		t.Fatalf("Read returned record %p, want nil", record)
+	}
+}
+
+func TestMemorySinkRead_ConcurrentReaders(t *testing.T) {
 	t.Parallel()
 
 	const (
-		capacity    = 16
-		publishers  = 8
-		perProducer = 100
-		total       = publishers * perProducer
+		readers = 8
+		records = 100
 	)
 
-	sink := newTestMemorySinkWithCapacity(t, capacity)
+	sink := newTestMemorySinkWithCapacity(t, records)
+
+	for range records {
+		if err := sink.Publish(t.Context(), newTestLogRecord()); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+	}
 
 	var wg sync.WaitGroup
+	var received sync.Map
 
-	for producer := range publishers {
+	for range readers {
 		wg.Add(1)
 
-		go func(producer int) {
+		go func() {
 			defer wg.Done()
 
-			for sequence := range perProducer {
-				record := newTestLogRecord()
+			for {
+				record, err := sink.Read(t.Context())
+				if err != nil {
+					t.Errorf("Read: %v", err)
+					return
+				}
 
-				if err := sink.Publish(t.Context(), record); err != nil {
-					t.Errorf(
-						"producer %d, sequence %d: Publish: %v",
-						producer,
-						sequence,
-						err,
-					)
+				received.Store(record, struct{}{})
+
+				if sink.Len() == 0 {
 					return
 				}
 			}
-		}(producer)
-	}
-
-	received := make([]*LogRecord, 0, total)
-
-	for range total {
-		select {
-		case record := <-sink.Records():
-			received = append(received, record)
-
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for published records")
-		}
+		}()
 	}
 
 	wg.Wait()
 
-	if len(received) != total {
-		t.Fatalf("received %d records, want %d", len(received), total)
-	}
-}
+	count := 0
+	received.Range(func(_, _ any) bool {
+		count++
+		return true
+	})
 
-func TestMemorySinkRecords_ReturnsSameChannel(t *testing.T) {
-	t.Parallel()
-
-	sink := newTestMemorySink(t)
-
-	first := sink.Records()
-	second := sink.Records()
-
-	if first != second {
-		t.Fatal("Records returned different channels")
-	}
-}
-
-func TestMemorySinkRecords_ChannelIsReadOnly(t *testing.T) {
-	t.Parallel()
-
-	sink := newTestMemorySink(t)
-
-	if err := sink.Publish(t.Context(), newTestLogRecord()); err != nil {
-		t.Fatalf("Publish: %v", err)
-	}
-
-	record, ok := <-sink.Records()
-	if !ok {
-		t.Fatal("Records channel unexpectedly closed")
-	}
-
-	if record == nil {
-		t.Fatal("received nil record")
+	if count != records {
+		t.Fatalf("received %d unique records, want %d", count, records)
 	}
 }
 
