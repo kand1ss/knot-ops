@@ -2,14 +2,14 @@ package phase
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/domain/task"
-	"github.com/kand1ss/knot-ops/components/knotd/internal/core/hashing"
+	"github.com/kand1ss/knot-ops/components/knotd/internal/core/lifecycle"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/lock"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/logs"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
@@ -37,25 +37,21 @@ func (e emitter) emit(ev task.TaskEvent) {
 type Runner struct {
 	rtRegistry registry.RuntimeRegistry
 	wsLock     *lock.WorkspaceLock
-	runtime    runtime.Runtime
-	logsM      *logs.Manager
+	starter    *lifecycle.Starter
 	logger     *slog.Logger
-	rootCtx    context.Context
 }
 
 func NewRunner(
 	rtRegistry registry.RuntimeRegistry,
 	wsLock *lock.WorkspaceLock,
-	runtime runtime.Runtime,
+	rt runtime.Runtime,
 	logsM *logs.Manager,
-	rootCtx context.Context,
+	logCtx context.Context,
 ) Runner {
 	return Runner{
 		rtRegistry: rtRegistry,
 		wsLock:     wsLock,
-		runtime:    runtime,
-		logsM:      logsM,
-		rootCtx:    rootCtx,
+		starter:    lifecycle.NewStarter(rtRegistry, rt, logsM, logCtx),
 		logger:     slog.Default().With("component", "runner"),
 	}
 }
@@ -176,54 +172,49 @@ func (r *Runner) startUnit(ctx context.Context, taskID values.TaskID, wsID value
 	}
 	em.emit(svcEvent(taskID, u, task.StartingEvent{Message: "starting"}))
 
-	hash, err := hashing.ServiceHash(u.spec)
-	if err != nil {
-		st.failed.Add(1)
-		em.emit(failedEvent(taskID, u, err,
-			fmt.Sprintf("an error occurred while hashing service %q", u.service),
-			fmt.Sprintf("check the %q service configuration", u.service)))
-		return false
+	sh, err := r.starter.Start(ctx, wsID, u.spec)
+	if err == nil {
+		st.started.Add(1)
+		em.emit(svcEvent(taskID, u, task.RunningEvent{Message: fmt.Sprintf("pid: %s", sh.Handle.ID())}))
+		return true
 	}
 
-	sess, err := r.logsM.Open(r.rootCtx, wsID, u.service)
-	if err != nil {
-		st.failed.Add(1)
-		em.emit(failedEvent(taskID, u, err,
-			fmt.Sprintf("an internal error occurred while starting service %q", u.service),
-			"check the daemon logs",
-		))
-		return false
-	}
+	st.failed.Add(1)
+	em.emit(startFailedEvent(taskID, u, err))
+	return false
+}
 
-	beforeStart := time.Now()
-	handle, err := r.runtime.Start(ctx, u.spec, sess)
-	uptime := time.Since(beforeStart)
-
-	sess.Commit(err == nil)
-
-	if err != nil {
-		st.failed.Add(1)
-		em.emit(failedEvent(taskID, u, err,
+func startFailedEvent(taskID values.TaskID, u PhaseUnit, err error) task.ServiceEvent {
+	var se *lifecycle.StartError
+	if !errors.As(err, &se) { // unreachable unless Start grows an untyped return path
+		return failedEvent(taskID, u, err,
 			fmt.Sprintf("an error occurred while starting service %q", u.service),
-			fmt.Sprintf("check the %q service configuration, or run 'knot logs'", u.service)))
-		return false
+			"run 'knot logs'")
 	}
 
-	// AlreadyRegistered is NOT benign here: we just spawned a second, untracked process.
-	if err := r.rtRegistry.Register(registry.ServiceHandle{
-		Workspace: wsID, Service: u.service, Hash: hash, Handle: handle, Uptime: uptime.Seconds(),
-	}); err != nil {
-		st.failed.Add(1)
-		r.stopOrphaned(ctx, handle, stopGrace, wsID, u.service)
-		em.emit(failedEvent(taskID, u, err,
-			fmt.Sprintf("an error occurred while registering service %q", u.service),
-			"check for duplicate entries in the configuration, or run 'knot logs'"))
-		return false
+	svc := u.service
+	switch se.Stage {
+	case lifecycle.StageHash:
+		return failedEvent(taskID, u, se.Err,
+			fmt.Sprintf("an error occurred while hashing service %q", svc),
+			fmt.Sprintf("check the %q service configuration", svc))
+	case lifecycle.StageLogOpen:
+		return failedEvent(taskID, u, se.Err,
+			fmt.Sprintf("an internal error occurred while starting service %q", svc),
+			"check the daemon logs")
+	case lifecycle.StageStart:
+		return failedEvent(taskID, u, se.Err,
+			fmt.Sprintf("an error occurred while starting service %q", svc),
+			fmt.Sprintf("check the %q service configuration, or run 'knot logs'", svc))
+	default: // StageRegister
+		ctxMsg := fmt.Sprintf("an error occurred while registering service %q", svc)
+		solution := "check for duplicate entries in the configuration, or run 'knot logs'"
+		if se.OrphanErr != nil {
+			ctxMsg += fmt.Sprintf("; the spawned process could not be stopped (%v) and may still be running untracked", se.OrphanErr)
+			solution = "stop the process manually; run 'knot logs'"
+		}
+		return failedEvent(taskID, u, se.Err, ctxMsg, solution)
 	}
-
-	st.started.Add(1)
-	em.emit(svcEvent(taskID, u, task.RunningEvent{Message: fmt.Sprintf("pid: %s", handle.ID())}))
-	return true
 }
 
 // firstUnavailableDependency returns a direct dependency that failed or was
@@ -244,23 +235,6 @@ func firstUnavailableDependency(
 	return "", false
 }
 
-// stopOrphaned is a best-effort cleanup for a process that was started but
-// could not be safely registered/tracked. Leaving it running untracked is a
-// silent resource leak and, worse, an unkillable zombie from knot's own
-// perspective (not in rtRegistry -> `knot down` will never see it).
-func (r *Runner) stopOrphaned(
-	ctx context.Context,
-	handle runtime.RunHandle,
-	grace time.Duration,
-	wsId values.WorkspaceID,
-	service values.ServiceName,
-) {
-	if err := handle.Stop(ctx, grace); err != nil {
-		slog.Error("failed to stop orphaned service after registration failure",
-			"workspace", wsId, "service", service, "error", err)
-	}
-}
-
 func (r *Runner) stopUnit(
 	ctx context.Context,
 	taskID values.TaskID,
@@ -278,24 +252,32 @@ func (r *Runner) stopUnit(
 		return
 	}
 
-	if err := h.Handle.Stop(ctx, stopGrace); err != nil {
+	err := lifecycle.StopAndDeregister(ctx, r.rtRegistry, h, stopGrace)
+
+	var (
+		stopErr  *lifecycle.StopError
+		deregErr *lifecycle.DeregisterError
+	)
+	switch {
+	case err == nil:
+		st.stopped.Add(1)
+		em.emit(svcEvent(taskID, u, task.StoppedEvent{Message: fmt.Sprintf("pid: %s", h.Handle.ID())}))
+
+	case errors.As(err, &stopErr):
 		st.failed.Add(1)
 		r.logger.Error("stop failed", "workspace", wsID, "service", u.service, "error", err)
-		em.emit(failedEvent(taskID, u, err,
+		em.emit(failedEvent(taskID, u, stopErr.Err,
 			fmt.Sprintf("an error occurred while stopping service %q", u.service),
 			"run 'knot logs'; the process may still be running"))
-		return
-	}
 
-	// Process is dead. A Remove failure must NOT re-stop it (old code did): just report.
-	if err := r.rtRegistry.Remove(h); err != nil {
+	case errors.As(err, &deregErr):
 		st.failed.Add(1)
-		em.emit(failedEvent(taskID, u, err,
+		em.emit(failedEvent(taskID, u, deregErr.Err,
 			fmt.Sprintf("service %q stopped, but removing it from the runtime registry failed", u.service),
 			"internal daemon error; run 'knot logs'"))
-		return
-	}
 
-	st.stopped.Add(1)
-	em.emit(svcEvent(taskID, u, task.StoppedEvent{Message: fmt.Sprintf("pid: %s", h.Handle.ID())}))
+	default: // unreachable unless the helper grows a new error type
+		st.failed.Add(1)
+		em.emit(failedEvent(taskID, u, err, "unexpected stop failure", "run 'knot logs'"))
+	}
 }

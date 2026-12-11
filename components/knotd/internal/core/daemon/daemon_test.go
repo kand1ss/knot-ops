@@ -18,6 +18,7 @@ import (
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/registry/workspace"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/supervisor"
+	dRuntime "github.com/kand1ss/knot-ops/components/knotd/internal/core/supervisor/runtime"
 	"github.com/kand1ss/knot-ops/components/knotd/internal/core/values"
 )
 
@@ -82,33 +83,66 @@ type recordingRuntimeRegistry struct {
 	registry.RuntimeRegistry
 
 	mu      sync.Mutex
+	handles []handleT
 	removed []handleT
 	err     error
+}
+
+func (r *recordingRuntimeRegistry) ListAll() []handleT {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return slices.Clone(r.handles)
 }
 
 func (r *recordingRuntimeRegistry) Remove(h handleT) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
 	r.removed = append(r.removed, h)
-	return r.err
+	if r.err != nil {
+		return r.err
+	}
+
+	i := slices.IndexFunc(r.handles, func(c handleT) bool {
+		return c.Workspace == h.Workspace && c.Service == h.Service
+	})
+	if i < 0 {
+		return nil
+	}
+
+	if r.handles[i].Handle != h.Handle {
+		return registry.ErrHandleNotMatch
+	}
+	r.handles = slices.Delete(r.handles, i, i+1)
+	return nil
 }
 
-func (r *recordingRuntimeRegistry) setErr(err error) {
+func (r *recordingRuntimeRegistry) setHandles(handles ...handleT) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.err = err
+
+	r.handles = slices.Clone(handles)
 }
 
 func (r *recordingRuntimeRegistry) removedCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
 	return len(r.removed)
 }
 
 func (r *recordingRuntimeRegistry) snapshot() []handleT {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
 	return slices.Clone(r.removed)
+}
+
+func (r *recordingRuntimeRegistry) setErr(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.err = err
 }
 
 // fakeSupervisor satisfies eventSource (see the seam patch in the analysis).
@@ -1158,6 +1192,384 @@ func TestShutdown_RetiresIdleSessions(t *testing.T) {
 	}
 
 	_ = s
+}
+
+type recordingRunHandle struct {
+	mu sync.Mutex
+
+	id        string
+	exited    chan struct{}
+	exitOnce  sync.Once
+	stopCalls int
+	stopErr   error
+	onStop    func()
+}
+
+func newRecordingRunHandle(id string) *recordingRunHandle {
+	return &recordingRunHandle{
+		id:     id,
+		exited: make(chan struct{}),
+	}
+}
+
+func (h *recordingRunHandle) ID() string {
+	return h.id
+}
+
+func (h *recordingRunHandle) Exited() <-chan struct{} {
+	return h.exited
+}
+
+func (h *recordingRunHandle) Stop(
+	ctx context.Context,
+	grace time.Duration,
+) error {
+	h.mu.Lock()
+	h.stopCalls++
+	err := h.stopErr
+	onStop := h.onStop
+	h.mu.Unlock()
+
+	h.exitOnce.Do(func() {
+		close(h.exited)
+	})
+
+	if onStop != nil {
+		onStop()
+	}
+
+	return err
+}
+
+func (h *recordingRunHandle) Inspect(
+	ctx context.Context,
+) (dRuntime.Status, error) {
+	return dRuntime.Status{}, nil
+}
+
+func (h *recordingRunHandle) DrainLogs() error {
+	return nil
+}
+
+func (h *recordingRunHandle) calls() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return h.stopCalls
+}
+
+func TestShutdown_StopsRunningServices(t *testing.T) {
+	e := newEnv(t)
+
+	wsID := values.NewWorkspaceId()
+
+	services := []string{
+		"backend",
+		"database",
+		"frontend",
+	}
+
+	handles := make([]handleT, 0, len(services))
+	runHandles := make([]*recordingRunHandle, 0, len(services))
+
+	for _, service := range services {
+		service := service
+
+		h := newHandle(wsID, service)
+		rh := newRecordingRunHandle(service)
+
+		h.Handle = rh
+
+		// Every successful Stop causes Supervisor to observe Exited.
+		rh.onStop = func() {
+			code := int32(0)
+			e.sup.send(t, supervisor.Event{
+				Status:   supervisor.EventExited,
+				Handle:   h,
+				ExitCode: &code,
+			})
+		}
+
+		handles = append(handles, h)
+		runHandles = append(runHandles, rh)
+	}
+
+	e.rt.setHandles(handles...)
+
+	e.start(t)
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		posTimeout,
+	)
+	defer cancel()
+
+	if err := e.d.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown() error = %v, want nil", err)
+	}
+
+	// Every process must have received exactly one Stop call
+	// and must have exited.
+	for i, rh := range runHandles {
+		if got := rh.calls(); got != 1 {
+			t.Errorf(
+				"service %q Stop calls = %d, want 1",
+				services[i],
+				got,
+			)
+		}
+
+		select {
+		case <-rh.Exited():
+		default:
+			t.Errorf(
+				"service %q has not exited after Shutdown",
+				services[i],
+			)
+		}
+	}
+
+	if got := len(e.rt.ListAll()); got != 0 {
+		t.Errorf(
+			"active handles after shutdown = %d, want 0",
+			got,
+		)
+	}
+}
+
+func TestShutdown_ConcurrentCallersWaitForSameShutdown(t *testing.T) {
+	e := newEnv(t)
+	e.start(t)
+
+	// Keep shutdown in progress until all callers have joined.
+	release := make(chan struct{})
+
+	e.d.wg.Add(1)
+	go func() {
+		defer e.d.wg.Done()
+		<-release
+	}()
+
+	const callers = 5
+
+	type result struct {
+		id  int
+		err error
+	}
+
+	started := make(chan struct{}, callers)
+	results := make(chan result, callers)
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		posTimeout*3,
+	)
+	defer cancel()
+
+	rootDone := e.d.rootCtx.Done()
+
+	for i := 0; i < callers; i++ {
+		go func(id int) {
+			started <- struct{}{}
+
+			results <- result{
+				id:  id,
+				err: e.d.Shutdown(ctx),
+			}
+		}(i)
+	}
+
+	// Wait until shutdown reaches its linearization point.
+	select {
+	case <-rootDone:
+	case <-time.After(posTimeout):
+		close(release)
+		t.Fatal("Shutdown did not cancel root context")
+	}
+
+	// Ensure every caller has started its Shutdown invocation.
+	for i := 0; i < callers; i++ {
+		select {
+		case <-started:
+		case <-time.After(posTimeout):
+			close(release)
+			t.Fatal("not all Shutdown callers started")
+		}
+	}
+
+	// Shutdown must not complete while the blocker is active.
+	select {
+	case got := <-results:
+		close(release)
+		t.Fatalf(
+			"Shutdown caller %d returned before shutdown completed: %v",
+			got.id,
+			got.err,
+		)
+	default:
+	}
+
+	close(release)
+
+	// Every caller must observe the same successful shutdown.
+	for i := 0; i < callers; i++ {
+		select {
+		case got := <-results:
+			if got.err != nil {
+				t.Errorf(
+					"Shutdown caller %d returned error: %v",
+					got.id,
+					got.err,
+				)
+			}
+
+		case <-time.After(posTimeout):
+			t.Fatal("not all Shutdown callers returned")
+		}
+	}
+}
+
+func TestShutdown_CallerDeadlineDoesNotCancelShutdown(t *testing.T) {
+	e := newEnv(t)
+	e.start(t)
+
+	release := make(chan struct{})
+
+	e.d.wg.Add(1)
+	go func() {
+		defer e.d.wg.Done()
+		<-release
+	}()
+
+	shortCtx, cancel := context.WithTimeout(
+		context.Background(),
+		posTimeout,
+	)
+	defer cancel()
+
+	// This caller must time out while shutdown is still running.
+	err := e.d.Shutdown(shortCtx)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		close(release)
+		t.Fatalf(
+			"Shutdown() error = %v, want context.DeadlineExceeded",
+			err,
+		)
+	}
+
+	// The shutdown itself must still be in progress.
+	select {
+	case <-e.d.shutdownDone:
+		close(release)
+		t.Fatal("shutdown completed despite the active blocker")
+	default:
+	}
+
+	// A subsequent caller must be able to wait for the same shutdown.
+	close(release)
+
+	ctx, cancelWait := context.WithTimeout(
+		context.Background(),
+		posTimeout,
+	)
+	defer cancelWait()
+
+	if err := e.d.Shutdown(ctx); err != nil {
+		t.Fatalf("second Shutdown() error = %v, want nil", err)
+	}
+
+	select {
+	case <-e.d.shutdownDone:
+	default:
+		t.Fatal("shutdownDone is not closed after successful shutdown")
+	}
+}
+
+func TestShutdown_AfterCompletionIsIdempotent(t *testing.T) {
+	e := newEnv(t)
+
+	wsID := values.NewWorkspaceId()
+	h := newHandle(wsID, "backend")
+	rh := newRecordingRunHandle("backend")
+
+	h.Handle = rh
+
+	rh.onStop = func() {
+		code := int32(0)
+		e.sup.send(t, supervisor.Event{
+			Status:   supervisor.EventExited,
+			Handle:   h,
+			ExitCode: &code,
+		})
+	}
+
+	e.rt.setHandles(h)
+	e.start(t)
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		posTimeout,
+	)
+	defer cancel()
+
+	if err := e.d.Shutdown(ctx); err != nil {
+		t.Fatalf("first Shutdown() error = %v", err)
+	}
+
+	if err := e.d.Shutdown(ctx); err != nil {
+		t.Fatalf("second Shutdown() error = %v, want nil", err)
+	}
+
+	if got := rh.calls(); got != 1 {
+		t.Errorf("Stop calls = %d, want 1", got)
+	}
+}
+
+func TestShutdown_BeforeStartIsNoop(t *testing.T) {
+	e := newEnv(t)
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		posTimeout,
+	)
+	defer cancel()
+
+	if err := e.d.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown() before Start() error = %v, want nil", err)
+	}
+}
+
+func TestShutdown_AfterUnexpectedSupervisorClosure(t *testing.T) {
+	e := newEnv(t)
+	logs := e.captureLogs()
+
+	e.start(t)
+
+	e.sup.closeEvents()
+
+	select {
+	case <-e.d.rootCtx.Done():
+	case <-time.After(posTimeout):
+		t.Fatal("unexpected events closure did not cancel root context")
+	}
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		posTimeout,
+	)
+	defer cancel()
+
+	if err := e.d.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown() error = %v, want nil", err)
+	}
+
+	if got := logs.errorCount(); got != 1 {
+		t.Errorf(
+			"error log count = %d, want 1",
+			got,
+		)
+	}
 }
 
 func TestSession_CanceledDownRemainsRegisteredUntilRunnerExits(t *testing.T) {
