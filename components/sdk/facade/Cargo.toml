@@ -20,7 +20,7 @@ tokio-stream = "0.1.18"
 thiserror = "2.0.18"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
